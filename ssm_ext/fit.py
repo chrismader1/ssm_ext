@@ -7,8 +7,6 @@ import ssm
 from sklearn.cluster import KMeans
 from scipy.special import logsumexp
 
-from .init import fit_kmeans
-
 import autograd.numpy as _anp
 from autograd.scipy.special import logsumexp as _ag_logsumexp
 from ssm.transitions import (RecurrentOnlyTransitions as _RecOnly,
@@ -42,19 +40,16 @@ def _stable_seed(*parts):
 # Stickiness
 # ---------------------------------------------------------------
 
-# Fixed self-transition stickiness for fit_rSLDS_restricted_em (Fox 2011
-# sticky prior applied to Linderman 2017 recurrent_only transitions).
-# Empirical safe band across baseline / long-dwell / short-dwell synthetic
-# price DGPs is ~[5, 15]; midpoint 10 is comfortably interior so the chain
-# neither collapses (kappa < 5) nor freezes (kappa >> 20). Structural
-# hyperparameter of the method, not a user-tunable knob.
+# The self-transition weight kappa is supplied per configuration by the
+# caller (kappa = ln(L - 1) from the measured dwell L; ssm_experiments) and is
+# added to the transition logits at every step (additive mechanism).
 
 
 class StickyRecurrentOnly(_RecOnly):
     """Recurrent-only rSLDS transitions with fixed self-transition stickiness.
 
-    Linderman et al. ("Bayesian Learning and Inference in Recurrent Switching
-    Linear Dynamical Systems", AISTATS 2017) define `recurrent_only`:
+    Linderman et al. (AISTATS 2017) rSLDS(ro): stick-breaking in the paper;
+    ssm's `recurrent_only` implements it as a softmax,
     log p(z_t=j | x) = R_j.x + r_j, with NO dependence on z_{t-1}, so the
     discrete state carries no temporal persistence of its own. This subclass
     adds Fox-style self-transition stickiness ("A sticky HDP-HMM with
@@ -86,7 +81,8 @@ class StickyRecurrentOnly(_RecOnly):
 
 
 class StickyRecurrent(_Recurrent):
-    """Full rSLDS(s) transitions (Linderman 2017 Eq. 4, shared-weights variant)
+    """Full rSLDS transitions: the ssm `recurrent` softmax gate (paper, Transition
+    Model; R shared across current regimes)
     with the SAME Fox-2011 self-transition stickiness as the other two sticky
     classes. Combines a per-state Markov matrix with a shared recurrence term:
 
@@ -95,12 +91,21 @@ class StickyRecurrent(_Recurrent):
     (then renormalised). Setting R=0 recovers exactly StickyStandard, so a
     fixed-matrix null is NESTED in this candidate -- the property the
     state-dependence test (T3) relies on. kappa is a constant; not added to
-    params, not optimised in the M-step.
+    params, not optimised in the M-step: the baseline and R are estimated with
+    kappa = 0 (fit_rSLDS_restricted_em, trn_mstep_plain) and kappa is a fixed
+    tilt on top, as for StickyStandard.
     """
 
     def __init__(self, K, D, M, kappa):
         super(StickyRecurrent, self).__init__(K, D, M=M)
         self.kappa = float(kappa)
+
+    def log_prior(self):
+        # ssm's RecurrentTransitions inherits StickyTransitions.log_prior, which
+        # reads self.kappa as a Dirichlet stickiness prior on log_Ps. kappa here
+        # is the gate offset only, so that prior is removed (alpha=1, M=0, no l2
+        # penalty: no other prior terms), matching StickyStandard.
+        return 0.0
 
     def log_transition_matrices(self, data, input, mask, tag):
         lp = super(StickyRecurrent, self).log_transition_matrices(
@@ -151,15 +156,29 @@ class StickyStandard(_Stationary):
 # Shared warm-up: closed-form (k-means) seed + occupancy-revert anchor
 # ---------------------------------------------------------------
 
+def _innovation_var(cluster_vars, rho, q_min):
+    """AR(1) innovation variance from a within-cluster (stationary) variance:
+    Q = (1 - a^2) Var(x), floored at q_min (model: stationary var Q/(1-a^2))."""
+    rho = np.clip(np.asarray(rho, dtype=float), -0.999, 0.999)
+    return np.maximum((1.0 - rho ** 2) * np.asarray(cluster_vars, dtype=float), q_min)
+
+
+def _residual_obs_var(y, C, d, x_proxy, floor=1e-4):
+    """Observation-noise start: variance of y left unexplained by the latent
+    proxy, y - C x_proxy - d (the latents already carry the rest), floored."""
+    res = np.asarray(y, dtype=float) - np.asarray(x_proxy, dtype=float) @ np.asarray(C, dtype=float).T - np.asarray(d, dtype=float)
+    v = np.var(res, axis=0)
+    return np.clip(np.nan_to_num(v, nan=1.0, posinf=1e6, neginf=floor), floor, 1e6)
+
+
 def _closed_form_warmstart(mdl, y, params, *, closed_form_fn, trans_param_names,
                            C=None, d=None, n_iter_em=10, seed=None, b_pattern=None,
                            enforce_diag_A=True, C_mask=None, d_mask=None, q_min=1e-6,
                            copy_emissions=True):
     """Seed `mdl` from a closed-form (k-means) fit and return the base_state that the
     occupancy-revert guardrail falls back to. Shared by every EM fitter
-    (restricted/unrestricted, rSLDS/SLDS) so all four warm up by the SAME procedure;
-    only `closed_form_fn` (recurrent vs standard gate) and `trans_param_names`
-    (("Rs","r") vs ("log_Ps",)) differ.
+    (restricted/unrestricted, rSLDS/SLDS); only `closed_form_fn`,
+    `trans_param_names` and `copy_emissions` differ.
 
     For unrestricted fits the caller passes an initial C,d (e.g. identity/PCA) so the
     closed-form seed is well defined; the subsequent EM is free to relearn the
@@ -199,7 +218,7 @@ def _estimate_masked_loadings(C, d, y, C_mask):
     Cells with C_mask != 0 (e.g. the factor1 / factor1_vix return loadings c_i)
     are learned from data by least squares against the latent proxy. Cells with
     C_mask == 0 (the fixed fundamental rows, the VIX structural row) are left
-    EXACTLY as passed. Fund / factor2 carry an all-zero mask, so their C is
+    EXACTLY as passed. Fund* configurations carry an all-zero mask, so their C is
     returned unchanged (locked, never learned).
 
     A free loading left at its 0 init makes its latent column dead in
@@ -243,9 +262,9 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
     
     """
     params: dict(n_regimes, dim_latent, single_subspace)
-    transition_kind: "recurrent" (default; Eq.4 shared variant; nu = log_Ps[z_t] + R.x,
+    transition_kind: "recurrent" (default; ssm softmax gate; nu = log_Ps[z_t] + R.x,
                      nests the fixed-matrix SLDS at R=0) or "recurrent_only"
-                     (legacy Linderman rSLDS(ro); nu = R.x + r; no Markov term,
+                     (Linderman rSLDS(ro); nu = R.x + r; no Markov term,
                      does NOT nest the SLDS). Both are native ssm transition
                      classes.
     """
@@ -264,19 +283,13 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
     single_subspace = params["single_subspace"]
 
     # observation noise
-    def safe_log_inv(var, lo=1e-6, hi=1e6):
+    def safe_log_var(var, lo=1e-6, hi=1e6):
         var = np.nan_to_num(var, nan=hi, posinf=hi, neginf=hi)
         var = np.clip(var, lo, hi)
-        log_inv = np.log(1.0 / var)
-        return log_inv
+        return np.log(var)
 
     var = np.var(y, 0, keepdims=True)
-    log_inv = safe_log_inv(var)
-
-    # OPTIMAL CLUSTERS
-    if K is None:
-        K, cluster_stats = fit_kmeans(y, Ks=[2, 3, 4], display=False)
-        print(cluster_stats)
+    log_var = safe_log_var(var)
 
     # INSTANTIATE MODEL
     mdl = ssm.SLDS(N, K, D,
@@ -289,17 +302,10 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
 
     if N < D * K or D >= N:
 
-        # ssm.SLDS.initialize cannot be used here.
-        # The `D >= N` clause also covers single_subspace K=1 with N == D: there
-        # the PCA in ssm's initializer explains all of y, noise_variance_ = 0,
-        # and inv_etas = log(0) = -inf (emissions.py:394). That case satisfies
-        # N >= D*K (so the N < D*K guard misses it) yet still must skip PCA. It runs PCA on y, then
-        # builds C via (random_orthogonal @ pca.components_). When D*Keff > N
-        # that matmul fails with a shape mismatch; when D*Keff == N it runs
-        # but PCA's noise_variance_ is 0, so ssm sets inv_etas = log(0) = -inf,
-        # silently corrupting the emission noise. We bypass it and initialise
-        # manually. See ssm_init_note.md.
-        # (Keff = 1 for single_subspace=True, else K.)
+        # ssm.SLDS.initialize is bypassed: its PCA fails (shape mismatch) when
+        # D*Keff > N, and when D*Keff == N (incl. K=1, N == D) it sets
+        # noise_variance_ = 0 -> inv_etas = log(0) = -inf. Keff = 1 if
+        # single_subspace else K.
 
         # discrete-state prior π
         mdl.init_state_distn.log_pi0 = np.log(np.full(K, 1.0 / K))
@@ -328,13 +334,6 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
         km.fit(y)
         order = np.argsort(km.cluster_centers_[:, 0])
         cluster_means = km.cluster_centers_[order]   # (K, N)
-        # Per-cluster variance of y, ordered to match cluster_means. This
-        # initialises sigmasq to the data scale of each regime. A flat tiny
-        # sigmasq (e.g. 1e-4) makes the iteration-1 E-step treat the
-        # high-variance regime's points as gross outliers, so all
-        # responsibility collapses onto one regime and the regimes degenerate.
-        
-        
         labels = km.labels_
         # Map old label -> rank in the sorted order so all per-cluster
         # quantities line up with cluster_means.
@@ -396,23 +395,22 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
         if single_subspace:
             mdl.emissions.Cs = np.eye(N, D)[None, :, :]  # shape (1,N,D)
             mdl.emissions.ds = np.zeros((1, N))
-            mdl.emissions.inv_etas = log_inv
+            mdl.emissions.inv_etas = log_var
         else:
             mdl.emissions.Cs = np.tile(np.eye(N, D), (K, 1, 1))  # shape (K,N,D)
             mdl.emissions.ds = np.zeros((K, N))
-            mdl.emissions.inv_etas = np.tile(log_inv, (K, 1))
+            mdl.emissions.inv_etas = np.tile(log_var, (K, 1))
 
     else:
-        mdl.initialize(y)  #, discrete_state_init_method="kmeans")  # default
+        mdl.initialize(y)
 
     # --- emission-variance floor (critical for the K=1 T1b nulls) ---
     # ssm stores the emission VARIANCE as etas = exp(inv_etas). It can reach 0
     # (-> inv_etas = -inf -> 1/exp(inv_etas) = inf in the Laplace E-step Hessian
     # at emissions.py:400 -> non-finite curvature -> AssertionError -> the fit is
     # skipped) two ways, both seen for K=1:
-    #   (1) init: mdl.initialize runs PCA; when the latent fully explains y
-    #       (K=1 with N == D) PCA noise_variance_ = 0 -> inv_etas = log(0). The
-    #       manual-init branch only guards N < D*K, so N == D slips through here.
+    #   (1) init: PCA noise_variance_ = 0 when the latent explains y (now
+    #       bypassed by the `D >= N` clause; floor kept as a guard).
     #   (2) EM: with one regime the emissions M-step can drive the residual
     #       variance to ~0.
     # Floor inv_etas from below. Variance floor 1e-4 sits far under the z-scored
@@ -429,10 +427,10 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
     mdl.emissions.m_step = _emi_mstep_floored
 
     # ---- shared warm-up: seed dynamics + discrete gate from the closed-form
-    #      (k-means) fit and keep it as the occupancy-revert anchor -- the SAME
-    #      procedure the restricted fitters use. Emissions are seeded from the current
-    #      init C,d and relearned by the (unrestricted) EM below; falls back silently
-    #      to the existing cold init if the closed-form seed is unavailable.
+    #      (k-means) fit and keep it as the occupancy-revert anchor: seed from
+    #      fit_rSLDS_restricted (closed-form recurrent_only gate), transplanting Rs
+    #      only; emissions relearned by EM. Falls back silently to the existing
+    #      cold init if the closed-form seed is unavailable.
     _wb_state = None
     if K > 1 and bool(params.get("single_subspace", True)):
         _C0 = np.array(mdl.emissions.Cs[0], dtype=float)
@@ -449,7 +447,7 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
                       method="laplace_em",
                       variational_posterior="structured_meanfield",
                       num_iters=n_iter_em,
-                      alpha=0.0,  # default: 0.0. Laplace-EM param: new params=(1−α)⋅M-step params+α⋅old 
+                      alpha=0.5,  # Laplace-EM damping eta: new=(1-a)*M-step+a*old; same as the restricted fits
                       initialize=False)
 
     xhat = q.mean_continuous_states[0]
@@ -499,8 +497,9 @@ def fit_rSLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
              there is no iterative trace, so elbo_start == elbo_end).
       q    : minimal posterior shim exposing mean_continuous_states.
 
-    Legacy EM knobs (n_iter_em, lam_dyn, lam_trn, delta, q_min) are accepted
-    for signature compatibility and ignored. b_pattern is accepted; "zero"
+    n_iter_em, lam_dyn, lam_trn, delta, enforce_diag_A and d_mask are unused
+    (accepted for signature parity); q_min floors
+    the process variance. b_pattern is accepted; "zero"
     entries zero the corresponding b dimension, "mu_form"/"free" leave it.
     """
     from sklearn.linear_model import LogisticRegression
@@ -533,17 +532,9 @@ def fit_rSLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
         emissions="gaussian",
         single_subspace=True,)
 
-    # learn the free factor loadings closed-form (fund/factor2: mask all-zero
-    # -> C returned unchanged, stays locked). Fixes the all-zero return loading.
+    # learn the free factor loadings closed-form (fund*: mask all-zero
+    # -> C returned unchanged, stays locked).
     C = _estimate_masked_loadings(C, d, y, C_mask)
-
-    # lock emissions to (C, d) with data-driven observation noise
-    obs_var = np.var(y, axis=0)
-    obs_var = np.clip(np.nan_to_num(obs_var, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
-    inv_etas = np.tile(np.log(1.0 / obs_var)[None, :], (K, 1))
-    mdl.emissions.Cs = C[None, :, :]
-    mdl.emissions.ds = d[None, :]
-    mdl.emissions.inv_etas = inv_etas
 
     # latent proxy x = C^+(y - d)
     U_svd, s_svd, Vt_svd = np.linalg.svd(C, full_matrices=False)
@@ -551,6 +542,14 @@ def fit_rSLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
     s_inv  = np.where(s_svd > 1e-8, 1.0 / s_safe, 0.0)
     C_pinv = (Vt_svd.T * s_inv) @ U_svd.T      # (D, N)
     x_proxy = (y - d) @ C_pinv.T               # (T, D)
+
+    # lock emissions to (C, d); observation noise = the variance of y the
+    # latent proxy leaves unexplained (the latents carry the rest, once)
+    obs_var = _residual_obs_var(y, C, d, x_proxy)
+    inv_etas = np.tile(np.log(obs_var)[None, :], (K, 1))
+    mdl.emissions.Cs = C[None, :, :]
+    mdl.emissions.ds = d[None, :]
+    mdl.emissions.inv_etas = inv_etas
 
     # ----- stage 1: assignment (k-means on [level, squared successive-diff])
     # The clustering feature space spans BOTH regime axes:
@@ -608,7 +607,7 @@ def fit_rSLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
     for d_idx, mode in enumerate(b_pattern):
         if mode == "zero":
             bs[:, d_idx] = 0.0
-    sigmasq = np.maximum(cluster_vars, q_min)          # (K, D)
+    sigmasq = _innovation_var(cluster_vars, rho, q_min)   # (K, D) innovation variance
     As = np.zeros((K, D, D))
     for k in range(K):
         np.fill_diagonal(As[k], np.clip(rho[k], -0.999, 0.999))
@@ -694,29 +693,29 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                              # the highest-ELBO iterate is retained as a drift guard.
     min_occupancy=0.05,      # per-regime usage floor; an EM run that drops the occupied-regime
                              # count below the closed-form's is rejected in favour of that fit
-    transition_kind="recurrent",   # default: full recurrent gate (Eq.4), nests sticky SLDS at R=0;
-    sticky_kappa=None):   # Fox sticky self-transition weight; None => no stickiness
-                             # "standard" -> SLDS (StickyStandard fixed matrix). Same kappa, same
-                             # warm-up / EM / occupancy-revert: the ONLY difference is the gate form.
+    transition_kind="recurrent",   # "recurrent" (default): ssm softmax gate, nests
+                                   # the sticky SLDS at R=0. "standard": fixed-transition SLDS
+                                   # (StickyStandard). Same kappa value, warm-up source, EM
+                                   # schedule and occupancy revert as 'recurrent'.
+    sticky_kappa=None):            # additive self-transition weight; None => no stickiness
 
     """
     True rSLDS via ssm (Laplace EM + structured mean field):
     - If C,d provided: emissions are fixed & shared (single_subspace=True).
     - If C,d None: emissions are learned as usual (unrestricted).
     - Robust emissions inversion with SVD+ridge (handles N<D and rank-deficient C).
-    - Split-EM outer loop (alpha=0.0):
-        * E-only pass  (freeze all m_steps) -> 1 iter
-        * M-enabled pass (enable dynamics/transitions/init; emissions fixed iff C,d provided) -> 1 iter
-        * Repeat n_iter_em times.
-    - After each M pass:
-        * enforce_diag_A (zero off-diagonals of A_k); clip |rho_k| <= a_max on diagonal
-        * b_pattern handling with µ bookkeeping (µ = b/(1-ρ))
-        * Emissions projection if fixed_emissions (respects C_mask, d_mask)
-    - Final E-only pass
-    - Returns (xhat, zhat, elbo_trace, q_last, mdl)
+    - Closed-form (k-means) warm start, then a single coupled Laplace-EM run in
+      chunks with damping alpha_damp, stopped on the running-best ELBO
+      (em_tol over EM_PATIENCE checks, cap n_iter_em); the highest-ELBO iterate
+      is restored.
+    - Every M-step: A diagonal clip to +-a_max, b zero-pattern, process-variance
+      floor q_min; mu = b/(1-rho) recorded in the final pass;
+      emissions fixed iff C,d provided (respects C_mask, d_mask).
+    - Returns (xhat, zhat, elbo_trace, q of highest-ELBO iterate, mdl)
 
     NOTE: This is the main EM-based restricted fitting algorithm: data-driven
-    init, a per-regime persistence cap (a_max), and a single coupled Laplace-EM
+    init, a single data-driven persistence cap a_max (same rule at every K), and a
+    single coupled Laplace-EM
     with damping and per-iteration identifiability constraints.
 
     ANTI-COLLAPSE GUARDRAILS (pre-declared, principled, frozen before scoring):
@@ -737,8 +736,9 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                        caught by the occupancy test.
       3. stationarity- |rho_k| clipped to a_max < 1 every M-step (no unit-root /
                        explosive A); process variance floored at q_min.
-      4. stickiness  - StickyRecurrentOnly gate (kappa=sticky_kappa) biases
-                       self-transitions -> enforces dwell, discourages flip-flop.
+      4. stickiness  - StickyRecurrent (or StickyStandard for transition_kind=
+                       "standard") adds kappa=sticky_kappa to the self-transition
+                       logits -> enforces dwell, discourages flip-flop.
       5. occupancy   - EM is accepted only if it preserves the closed-form fit's
                        count of regimes above the min_occupancy floor; otherwise
                        the closed-form fit is retained. EM that diverges outright
@@ -770,7 +770,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     assert len(b_pattern) == D and all(m in {"free", "zero", "mu_form"} for m in b_pattern)
 
     # Whether any emission entry is FREE to learn (factor1 / factor1_vix: the factor
-    # loadings c_i are learned). Fully-fixed models (fund*, factor2*) have all-zero
+    # loadings c_i are learned). Fully-fixed models (fund*) have all-zero
     # masks and keep emissions locked. This is what lets the c_i actually be estimated
     # rather than staying pinned at their 0 init.
     has_learnable_emissions = (
@@ -781,7 +781,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     #       carrying the SAME Fox sticky kappa so like-for-like comparisons
     #       isolate only the transition functional form.
     #   recurrent_only : nu = R.x + r              (Linderman rSLDS(ro); no z_t term)
-    #   recurrent      : nu = log_Ps[z_t] + R.x    (Linderman Eq.4 shared variant;
+    #   recurrent      : nu = log_Ps[z_t] + R.x    (ssm softmax gate, R shared;
     #                    nests the fixed matrix at R=0)
     #   standard       : fixed K x K matrix        (SLDS)
     if transition_kind not in ("recurrent_only", "recurrent", "standard"):
@@ -790,11 +790,11 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     _rec_only = (transition_kind == "recurrent_only")
     _rec_full = (transition_kind == "recurrent")
     # closed-form warm start: recurrent_only seeds from the closed-form gate fit;
-    # 'recurrent' seeds from the closed-form FIXED-MATRIX fit with Rs left at 0,
-    # i.e. EM starts exactly at the nested null and learns R from there.
+    # 'recurrent' transplants log_Ps from the closed-form fixed-matrix fit; Rs
+    # keeps the manual-init logistic-regression gate (N < D*K) or ssm's zero init.
     _closed_form_fn    = fit_rSLDS_restricted if _rec_only else fit_SLDS_restricted
     # names transplanted FROM the closed-form fit (the closed-form model only
-    # owns these); 'recurrent' additionally owns Rs, which stays at its zero init.
+    # owns these); 'recurrent' additionally owns Rs (not transplanted).
     _warm_trans_names  = ("Rs", "r") if _rec_only else ("log_Ps",)
     # names snapshotted/restored during EM (everything the live model optimises)
     _trans_param_names = (("Rs", "r") if _rec_only
@@ -804,7 +804,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     mdl = ssm.SLDS(
         N, K, D,
         transitions=("recurrent_only" if _rec_only
-                     else ("recurrent" if _rec_full else "standard")),  # placeholder; swapped below
+                     else ("recurrent" if _rec_full else "standard")),  # swapped for Sticky* below when sticky_kappa is set
         dynamics="diagonal_gaussian",
         emissions="gaussian",
         single_subspace=True,)
@@ -812,7 +812,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     # Swap the gate for the sticky variant carrying kappa on ALL classes
     # (Fox 2011 stickiness). sticky_kappa=None => keep the plain gate (no stickiness):
     #   recurrent_only -> StickyRecurrentOnly  (Linderman 2017 gate)
-    #   recurrent      -> StickyRecurrent      (Eq.4 shared variant, nests standard)
+    #   recurrent      -> StickyRecurrent      (ssm softmax gate, nests standard)
     #   standard       -> StickyStandard       (fixed K x K matrix)
     if sticky_kappa is None:
         pass  # no stickiness: keep the plain _RecOnly/_Recurrent/_Stationary gate
@@ -831,15 +831,16 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         assert C.shape == (N, D),  f"C must be (N,D)=({N},{D}), got {C.shape}"
         assert d.shape == (N,),    f"d must be (N,), got {d.shape}"
 
-        # simple data-driven noise init, then lock
+        # noise init at Var(y); C, d locked. For fully fixed emissions (fund*)
+        # Omega is re-estimated in every M-step (emi_mstep_noise_only).
         obs_var = np.var(y, axis=0)
         obs_var = np.clip(np.nan_to_num(obs_var, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
-        inv_etas_row = np.log(1.0 / obs_var)[None, :]     # (1, N)
+        inv_etas_row = np.log(obs_var)[None, :]           # (1, N)
         inv_etas     = np.tile(inv_etas_row, (K, 1))      # (K, N)
         mdl.emissions.Cs = C[None, :, :]
         mdl.emissions.ds = d[None, :]
         mdl.emissions.inv_etas = inv_etas
-        mdl.emissions.m_step = (lambda *_, **__: None)  # lock emissions
+        mdl.emissions.m_step = (lambda *_, **__: None)  # locked until the M pass
 
     # robust inversion for N<D and low-rank C, whether fixed or learned
     def _invert_ridge(self, data, input=None, mask=None, tag=None, ridge=1e-6):
@@ -859,12 +860,13 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     mdl.emissions._invert = _invert_ridge.__get__(mdl.emissions, mdl.emissions.__class__)
 
     # ----- initialisation
-    if fixed_emissions and N < D * K:
-        # k-means init can't run via ssm (PCA needs N >= D*K for some variants);
-        # do our own k-means on y to derive data-informed per-regime dynamics.
+    if fixed_emissions:
+        # Restricted (fixed / masked C, d): our own k-means init on the latent
+        # proxy at EVERY K, so a K = 1 null is initialised and |a|-capped by the
+        # same rule as its K >= 2 candidate (ssm's PCA init needs N >= D*K).
+        # Derives data-informed per-regime dynamics.
         # This is critical: random b init around zero causes EM to converge
         # to b ≈ 0 for all regimes (the local optimum nearest the init).
-        from sklearn.cluster import KMeans
         mdl.init_state_distn.log_pi0 = np.log(np.full(K, 1.0 / K))
         mdl.dynamics.mu_init     = np.zeros((K, D))
         mdl.dynamics.sigmasq_init = np.ones((K, D))
@@ -878,18 +880,33 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         C_pinv = (Vt_svd.T * s_inv) @ U_svd.T  # (D, N)
         x_proxy = (y - d) @ C_pinv.T  # (T, D)
 
-        # k-means on the proxy latent to find K cluster centres along each dim.
+        # k-means on [level, squared successive difference] of the proxy latent:
+        # the SAME partition (features, seed, ordering) as the closed-form fits
+        # (fit_SLDS_restricted / fit_rSLDS_restricted), so the R warm start
+        # below and the closed-form dynamics describe the same regimes.
+        _vf = np.zeros((T, D))
+        _vf[1:] = (x_proxy[1:] - x_proxy[:-1]) ** 2
+        _vf[0] = _vf[1] if T > 1 else 0.0
+        _feat = np.concatenate([x_proxy, _vf], axis=1)
+        _fm = _feat.mean(axis=0, keepdims=True)
+        _fs = _feat.std(axis=0, keepdims=True)
+        _fs = np.where(_fs > 1e-12, _fs, 1.0)
         km = KMeans(n_clusters=K, n_init=10, random_state=seed if seed is not None else 0)
-        km.fit(x_proxy)
-        # Order clusters by first-dim centre so labelling is deterministic.
-        order = np.argsort(km.cluster_centers_[:, 0])
-        cluster_means = km.cluster_centers_[order]  # (K, D)
+        km.fit((_feat - _fm) / _fs)
+        # Order clusters by the first LEVEL centroid (original units).
+        _lvl = km.cluster_centers_[:, :D] * _fs[:, :D] + _fm[:, :D]
+        order = np.argsort(_lvl[:, 0])
 
-        # Per-cluster moments of x_proxy, ordered to match cluster_means.
+        # Per-cluster moments of x_proxy, ordered by `order`.
         labels = km.labels_
         old_to_new = np.empty(K, dtype=int)
         for new_idx, old_idx in enumerate(order):
             old_to_new[old_idx] = new_idx
+        cluster_means = np.zeros((K, D))
+        for old_idx in range(K):
+            _pts = x_proxy[labels == old_idx]
+            cluster_means[old_to_new[old_idx]] = (_pts.mean(axis=0) if _pts.shape[0] > 0
+                                                  else x_proxy.mean(axis=0))
 
         # Per-cluster variance (regime data scale). A flat tiny sigmasq makes
         # the iteration-1 E-step treat the high-variance regime's points as
@@ -925,7 +942,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # stationary mean of each regime equals its k-means centroid.
         rho_init = cluster_ac1                       # (K, D)
         bs_init = (1.0 - rho_init) * cluster_means
-        sigmasq_init = np.maximum(cluster_vars, 1e-6)
+        sigmasq_init = _innovation_var(cluster_vars, rho_init, 1e-6)   # innovation variance
         # Diagonal A_k = a_k with small per-regime perturbation for symmetry
         # breaking; clip for stability.
         As_init = np.zeros((K, D, D))
@@ -939,8 +956,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # ----- transition warm start: supervised softmax gate.
         # Fit Rs (and, for recurrent_only, r) by multinomial logistic regression
         # of the next-step regime label on x_proxy, on the FIXED k-means labels
-        # -- the same gate fit used by the closed-form fitter and by Linderman's
-        # decision-list init. Without this the gate starts at R~0, EM frequently
+        # -- the same gate fit as fit_rSLDS_restricted. Without this the gate starts at R~0, EM frequently
         # fails to escape that degenerate point, and kappa stickiness then
         # collapses the chain to a single regime. Labels are remapped through
         # old_to_new so regime indices match the sorted dynamics ordering above.
@@ -971,7 +987,11 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                 Rs_init = 0.1 * npr.randn(K, D)
         else:
             Rs_init = 0.1 * npr.randn(K, D)
-        mdl.transitions.Rs   = Rs_init
+        if _rec_only or _rec_full:
+            # gate only when state dependence is on; a transition_kind="standard"
+            # model must not carry an Rs (scoring dispatches on its presence).
+            # Rs_init is still computed above, so the random stream is unchanged.
+            mdl.transitions.Rs = Rs_init
         if _rec_only:
             # gate bias exists only on the recurrent_only class; setting it on
             # StickyRecurrent would create a stray attribute and corrupt
@@ -985,7 +1005,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # standard error (~1/sqrt(n_min) for n_min the smallest cluster size).
         # The cap attenuates the A->unit-root drift during EM. Leak-free: it is
         # read from the IS k-means partition only.
-        # Closure local read by _enforce_identifiability_and_mu.
+        # Closure local read by dyn_mstep_plain and _enforce_identifiability_and_mu.
         cluster_sizes = np.array([int((labels == old_idx).sum()) for old_idx in range(K)])
         n_min = max(int(cluster_sizes.min()), 1)
         a_max = float(min(0.99, np.max(np.abs(cluster_ac1)) + 1.0 / np.sqrt(n_min)))
@@ -993,16 +1013,16 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     else:
         # k-means based init via ssm's built-in
         mdl.initialize(y)
-        # No data-driven cap available without the k-means partition; fall
-        # back to the stability bound so behaviour is unchanged on this path.
+        # Unrestricted path (no fixed emissions): no k-means partition, so the
+        # stability bound 0.999.
         a_max = 0.999
 
     # If emissions are fixed, re-pin (initialize(y) overwrites Cs/ds/inv_etas
     # via PCA on y, which is wrong when we want C, d locked to user values).
     if fixed_emissions:
-        obs_var = np.var(y, axis=0)
-        obs_var = np.clip(np.nan_to_num(obs_var, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
-        inv_etas_row = np.log(1.0 / obs_var)[None, :]
+        # observation noise = variance of y unexplained by the latent proxy
+        obs_var = _residual_obs_var(y, C, d, x_proxy)
+        inv_etas_row = np.log(obs_var)[None, :]
         inv_etas     = np.tile(inv_etas_row, (K, 1))
         mdl.emissions.Cs       = C[None, :, :]
         mdl.emissions.ds       = d[None, :]
@@ -1040,23 +1060,15 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         mdl.init_state_distn.m_step = (lambda *_, **__: None)
         mdl.emissions.m_step = (lambda *_, **__: None)
 
-    def dyn_mstep_plain(*args, **kwargs):
-        dyn_mstep_base(*args, **kwargs)     # ssm closed-form update
-        # floor process variances
+    def _dyn_mstep_legacy(*args, **kwargs):
+        # enforce_diag_A=False only: ssm update, then clip the diagonal and zero b
+        dyn_mstep_base(*args, **kwargs)
         if hasattr(mdl.dynamics, "sigmasq"):
             mdl.dynamics.sigmasq = np.maximum(mdl.dynamics.sigmasq, q_min)
-        # Enforce identifiability EVERY M-step (previously applied only once per
-        # outer iteration). With the single coupled laplace_em below, folding the
-        # A-persistence clip and b zero-pattern in here keeps every internal
-        # iteration constrained, preventing the A->unit-root drift / overshoot
-        # that produced the non-monotonic ELBO blow-ups.
         A = mdl.dynamics.As
         for k in range(K):
-            if enforce_diag_A:
-                A[k] = np.diag(np.clip(np.diag(A[k]), -a_max, a_max))
-            else:
-                di = np.clip(np.diag(A[k]), -a_max, a_max)
-                np.fill_diagonal(A[k], di)
+            di = np.clip(np.diag(A[k]), -a_max, a_max)
+            np.fill_diagonal(A[k], di)
         mdl.dynamics.As = A
         B = mdl.dynamics.bs
         for d_idx, mode in enumerate(b_pattern):
@@ -1064,10 +1076,78 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                 B[:, d_idx] = 0.0
         mdl.dynamics.bs = B
 
+    def dyn_mstep_plain(expectations, datas, inputs, masks, tags,
+                        continuous_expectations=None, **kwargs):
+        # RESTRICTED M-step (diagonal A, |a| <= a_max, b zero where b_pattern
+        # says so): per regime k and latent d, regress x_d,t on x_d,t-1 (plus an
+        # intercept only where b is free) from ssm's own expected sufficient
+        # statistics, with ssm's priors (J0, h0, Psi0, nu0); if |a| > a_max, a is
+        # set to the bound and b, q are re-solved given it. a, b and q are thus
+        # jointly the restricted maximizer, not a projection of the full one.
+        if not enforce_diag_A:
+            return _dyn_mstep_legacy(expectations, datas, inputs, masks, tags,
+                                     continuous_expectations=continuous_expectations,
+                                     **kwargs)
+        dyn = mdl.dynamics
+        if continuous_expectations is None:
+            Exx, Exy, Eyy, Ens = dyn._get_sufficient_statistics(
+                expectations, datas, inputs)
+        else:
+            Exx, Exy, Eyy, Ens = dyn._extend_given_sufficient_statistics(
+                expectations, continuous_expectations, inputs)
+        J0, h0 = np.asarray(dyn.J0), np.asarray(dyn.h0)
+        Psi0 = np.asarray(dyn.Psi0, dtype=float)
+        nu0 = float(dyn.nu0)
+        ib = Exx.shape[1] - 1                       # bias column (M = 0)
+        A = np.array(dyn.As, dtype=float)
+        B = np.array(dyn.bs, dtype=float)
+        Q = np.array(dyn.sigmasq, dtype=float)
+        for k in range(K):
+            if Ens[k] < 1:
+                continue                            # unused regime: keep params
+            Xk, Yk, Gk, Hk = Exx[k] + J0[k], Exy[k] + h0[k], Eyy[k], Exx[k]
+            a_row = np.zeros(D)
+            for di in range(D):
+                free_b = (b_pattern[di] != "zero")
+                S = [di, ib] if free_b else [di]
+                w = np.linalg.solve(Xk[np.ix_(S, S)], Yk[S, di])
+                a = float(w[0])
+                b = float(w[1]) if free_b else 0.0
+                if abs(a) > a_max:
+                    a = float(np.sign(a) * a_max)
+                    if free_b:
+                        b = float((Yk[ib, di] - a * Xk[di, ib]) / Xk[ib, ib])
+                sq = (Gk[di, di]
+                      - 2.0 * (a * Exy[k][di, di] + b * Exy[k][ib, di])
+                      + a * a * Hk[di, di] + 2.0 * a * b * Hk[di, ib]
+                      + b * b * Hk[ib, ib])
+                q = (sq + Psi0[di, di]) / (nu0 + Ens[k] + D + 1)
+                a_row[di] = a
+                B[k, di] = b
+                Q[k, di] = max(float(q), q_min)
+            A[k] = np.diag(a_row)
+        dyn.As = A
+        dyn.bs = B
+        dyn.sigmasq = Q
+
     def trn_mstep_plain(*args, **kwargs):
         if K == 1:
             return
-        trn_mstep_base(*args, **kwargs)     # ssm optimization over recurrent gates
+        if _rec_full and getattr(mdl.transitions, "kappa", None):
+            # Paper (Logit implementation): kappa is a fixed tilt on a LEARNED
+            # baseline. With a free baseline log_Ps the numerical M-step would
+            # simply absorb kappa*I (log_Ps_jj -> log_Ps_jj - kappa), so the
+            # baseline and R are estimated with kappa = 0 and kappa is restored
+            # for the E-step, filtering and scoring -- as the closed-form count
+            # update of the standard (SLDS) class already does.
+            _kap = mdl.transitions.kappa
+            mdl.transitions.kappa = 0.0
+            try:
+                trn_mstep_base(*args, **kwargs)
+            finally:
+                mdl.transitions.kappa = _kap
+        else:
+            trn_mstep_base(*args, **kwargs)  # numerical (recurrent_only) or closed-form counts (standard)
 
     def _enable_M_pass():
         mdl.dynamics.m_step = dyn_mstep_plain
@@ -1077,13 +1157,14 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         #   - unrestricted        -> learn full C (ssm base m_step)
         #   - factor1 / _vix      -> learn the C_mask=1 loadings, then clamp fixed cells
         #                            (emi_mstep_masked); this is what estimates c_i
-        #   - fund* / factor2*    -> fully fixed (no learnable cells) -> locked
+        #   - fund*               -> C, d fixed; only the observation noise
+        #                            Omega is estimated (emi_mstep_noise_only)
         if not fixed_emissions:
             mdl.emissions.m_step = emi_mstep_base
         elif has_learnable_emissions:
             mdl.emissions.m_step = emi_mstep_masked
         else:
-            mdl.emissions.m_step = (lambda *_, **__: None)
+            mdl.emissions.m_step = emi_mstep_noise_only
 
     def _enforce_identifiability_and_mu():
         # Honors enforce_diag_A. If False, keep off-diagonals; only
@@ -1161,18 +1242,71 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         emissions.Cs = C_mask * Cs + (1.0 - C_mask) * C_fix
         emissions.ds = d_mask * ds + (1.0 - d_mask) * d_fix
 
-    def emi_mstep_masked(*args, **kwargs):
-        # Run ssm's emissions M-step so the FREE loadings (C_mask=1) are estimated,
-        # then clamp the FIXED cells (C_mask=0 / d_mask=0) back to C, d. Net effect:
-        # factor1/_vix learn c_i while the VIX row [0..0,1] and d=0 stay fixed.
-        emi_mstep_base(*args, **kwargs)
-        # ssm's single_subspace emissions M-step collapses inv_etas to (1,N); the
-        # manual init uses (K,N). Restore (K,N) so the flattened emissions-param
-        # length is stable across the M-step (ssm's laplace-EM damping requires it).
-        ie = np.asarray(mdl.emissions.inv_etas)
-        if ie.ndim == 2 and ie.shape[0] == 1 and K > 1:
-            mdl.emissions.inv_etas = np.tile(ie, (K, 1))
-        _project_emissions_(mdl.emissions, C_fix=C, d_fix=d, C_mask=C_mask, d_mask=d_mask)
+    def emi_mstep_noise_only(discrete_expectations, continuous_expectations,
+                             datas, *args, **kwargs):
+        # C and d fixed (fund*): estimate only the observation noise Omega
+        # (diagonal, shared across regimes; paper: v_t^y ~ N(0, Omega)) as the
+        # mean squared residual y - C x - d over the posterior state samples
+        # ssm's Laplace-EM passes in. Same 1e-4 variance floor as the other fits.
+        Cc = np.asarray(C, dtype=float)
+        dc = np.asarray(d, dtype=float)
+        ss = np.zeros(N)
+        n_obs = 0
+        for x_s, y_s in zip(continuous_expectations, datas):
+            res = (np.asarray(y_s, dtype=float)
+                   - np.asarray(x_s, dtype=float) @ Cc.T - dc)
+            ss += np.sum(res ** 2, axis=0)
+            n_obs += res.shape[0]
+        var = np.maximum(ss / max(n_obs, 1), 1e-4)
+        n_rows = np.asarray(mdl.emissions.inv_etas).shape[0]
+        mdl.emissions.inv_etas = np.tile(np.log(var)[None, :], (n_rows, 1))
+
+    def emi_mstep_masked(discrete_expectations, continuous_expectations,
+                         datas, *args, **kwargs):
+        # RESTRICTED emissions M-step (factor1 / _vix): per observation row n,
+        # regress y_n - (fixed C cells) x - d_n on the FREE loadings only (plus
+        # an intercept where d_mask = 1), over the posterior state samples
+        # ssm's Laplace-EM passes in; Omega_n = residual variance (1e-4 floor).
+        # Fixed cells (VIX row, d = 0) are never estimated.
+        Cf = np.asarray(C, dtype=float)
+        df_ = np.asarray(d, dtype=float)
+        Cm = (np.zeros((N, D)) if C_mask is None
+              else np.broadcast_to(np.asarray(C_mask, dtype=float), (N, D)))
+        dm = (np.zeros(N) if d_mask is None
+              else np.broadcast_to(np.asarray(d_mask, dtype=float), (N,)))
+        X = np.concatenate([np.asarray(x_s, dtype=float)
+                            for x_s in continuous_expectations], axis=0)
+        Y = np.concatenate([np.asarray(y_s, dtype=float) for y_s in datas], axis=0)
+        C_new = Cf.copy()
+        d_new = df_.copy()
+        var = np.zeros(N)
+        for n in range(N):
+            free = np.flatnonzero(Cm[n] != 0)
+            target = Y[:, n] - X @ (Cf[n] * (Cm[n] == 0))
+            if dm[n] == 0:
+                target = target - df_[n]
+            cols = [X[:, free]] if free.size else []
+            if dm[n] != 0:
+                cols.append(np.ones((X.shape[0], 1)))
+            if cols:
+                Z = np.column_stack(cols)
+                coef, *_ = np.linalg.lstsq(Z, target, rcond=None)
+                resid = target - Z @ coef
+                if free.size:
+                    C_new[n, free] = coef[:free.size]
+                if dm[n] != 0:
+                    d_new[n] = coef[-1]
+            else:
+                resid = target
+            var[n] = max(float(np.mean(resid ** 2)), 1e-4)
+        Cs = np.array(mdl.emissions.Cs, dtype=float)
+        Cs[...] = C_new
+        ds = np.array(mdl.emissions.ds, dtype=float)
+        ds[...] = d_new
+        mdl.emissions.Cs = Cs
+        mdl.emissions.ds = ds
+        n_rows = np.asarray(mdl.emissions.inv_etas).shape[0]
+        mdl.emissions.inv_etas = np.tile(np.log(var)[None, :], (n_rows, 1))
 
 
     # ----- coupled Laplace-EM, warm-started, within the constrained space.
@@ -1192,7 +1326,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
             As=np.array(mdl.dynamics.As), bs=np.array(mdl.dynamics.bs),
             sigmasq=np.array(mdl.dynamics.sigmasq),
             Cs=np.array(mdl.emissions.Cs), ds=np.array(mdl.emissions.ds),
-            inv_etas=np.array(mdl.emissions.inv_etas))
+            inv_etas=np.array(mdl.emissions.inv_etas),
+            log_pi0=np.array(mdl.init_state_distn.log_pi0))
         s["_trans"] = {nm: np.array(getattr(mdl.transitions, nm))
                        for nm in _trans_param_names}
         return s
@@ -1204,6 +1339,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
             setattr(mdl.transitions, nm, v)
         mdl.emissions.Cs = s["Cs"]; mdl.emissions.ds = s["ds"]
         mdl.emissions.inv_etas = s["inv_etas"]
+        mdl.init_state_distn.log_pi0 = s["log_pi0"]
 
     EM_CHUNK = 2             # iterations between convergence checks
     EM_PATIENCE = 3          # consecutive checks w/o a >em_tol best-ELBO gain -> converged
@@ -1216,6 +1352,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     best_elbo = -np.inf
     best_snap = None
     q_best = None
+    x_best = None            # latent mean AT the best iterate (q is updated in place)
     no_improve = 0
     converged = False
     while iters_done < cap:
@@ -1237,8 +1374,10 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                 mdl.dynamics.bs = mdl.dynamics.bs + 1e-3 * rng.randn(*mdl.dynamics.bs.shape)
         if not fit_ok:
             break
-        elbo_trace.extend(list(elbo))
-        iters_done += len(elbo)
+        # ssm returns num_iters + 1 ELBOs (the chunk's starting value first):
+        # count the iterations actually run and keep the starting value once
+        elbo_trace.extend(list(elbo) if not elbo_trace else list(elbo[1:]))
+        iters_done += n_this
         cur = float(elbo[-1])
         # CONVERGENCE on the RUNNING-BEST ELBO. The projected-EM ELBO is non-monotone:
         # consecutive-step relative changes oscillate at the few-percent level, so a
@@ -1246,12 +1385,18 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # progress). The running-best ELBO is what plateaus. Converged := the best ELBO
         # fails to improve by more than em_tol (relative) for EM_PATIENCE consecutive
         # checks. best_snap always tracks the argmax iterate (drift guard).
-        improved_materially = (np.isfinite(cur) and
-                               cur > best_elbo + em_tol * (abs(best_elbo) + 1e-12))
+        if not np.isfinite(best_elbo):
+            improved_materially = bool(np.isfinite(cur))   # first finite ELBO
+        else:
+            improved_materially = (np.isfinite(cur) and
+                                   cur > best_elbo + em_tol * (abs(best_elbo) + 1e-12))
         if np.isfinite(cur) and cur > best_elbo:
             best_elbo = cur
             best_snap = _snapshot()
             q_best = q_last
+            # ssm reuses and updates the same posterior object in later chunks,
+            # so keep a COPY of the best iterate's latent mean
+            x_best = np.array(q_last.mean_continuous_states[0], dtype=float)
         if improved_materially:
             no_improve = 0
         else:
@@ -1284,7 +1429,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     _enforce_identifiability_and_mu()
     if fixed_emissions:
         _project_emissions_(mdl.emissions, C_fix=C, d_fix=d, C_mask=C_mask, d_mask=d_mask)
-    xhat = q_use.mean_continuous_states[0]
+    xhat = (x_best if (best_snap is not None and x_best is not None)
+            else q_use.mean_continuous_states[0])
     zhat = mdl.most_likely_states(xhat, y)
 
     # ---- anti-collapse acceptance test: EM is accepted only if it preserves the
@@ -1342,23 +1488,6 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     return xhat, zhat, np.asarray(elbo_trace, dtype=float), q_use, mdl
 
 
-def fit_SLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
-        b_pattern=None, enforce_diag_A=True, q_min=1e-6, alpha_damp=0.5,
-        C_mask=None, d_mask=None, warm_start=True, em_tol=1e-3, min_occupancy=0.05):
-    """Restricted SLDS via the SAME warm-up + constrained Laplace-EM + occupancy-revert
-    pipeline as fit_rSLDS_restricted_em, carrying the SAME Fox sticky kappa
-    (sticky_kappa). The ONLY difference is the transition form: a fixed K x K matrix
-    (StickyStandard) instead of the recurrent gate (StickyRecurrentOnly). This is the
-    matched comparator for the T3 state-dependence test, so rSLDS - SLDS isolates
-    exactly the recurrent term R.x, with stickiness, warm-up, EM engine, guardrails
-    and occupancy-revert all held identical."""
-    return fit_rSLDS_restricted_em(
-        y, params, C=C, d=d, n_iter_em=n_iter_em, seed=seed, b_pattern=b_pattern,
-        enforce_diag_A=enforce_diag_A, q_min=q_min, alpha_damp=alpha_damp,
-        C_mask=C_mask, d_mask=d_mask, warm_start=warm_start, em_tol=em_tol,
-        min_occupancy=min_occupancy, transition_kind="standard")
-
-
 # ---------------------------------------------------------------
 # Fit HMM (ssm) — strict-parity drop-in for fit_rSLDS
 # ---------------------------------------------------------------
@@ -1368,7 +1497,7 @@ def fit_SLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
 #                      matches rSLDS dynamics="diagonal_gaussian" + diagonal
 #                      emission noise — no full-Σ information is hidden)
 #   - transitions    : "standard"           (stationary K×K transition matrix;
-#                      geometric dwell-time, as agreed)
+#                      geometric dwell-time)
 #   - init           : init_method="kmeans" (matches rSLDS k-means init)
 #   - fit method     : "em"                 (exact EM for HMM; analogue of
 #                      Laplace-EM for rSLDS)
@@ -1381,7 +1510,7 @@ def fit_SLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
 #   mdl.emissions is synthesized from mdl.observations:
 #       Cs       = zeros((K, N, N))        # D := N, Cs·x drops out
 #       ds       = observations.mus        # (K, N)
-#       inv_etas = log(1/sigmasq)          # (K, N),  == log(1/var_k)
+#       inv_etas = log(sigmasq)            # (K, N),  == log(var_k)
 #   most_likely_states(x, y) and expected_states(x, y, mask=None) are shimmed
 #   to ignore x and delegate to the HMM's own Viterbi / forward-backward.
 #   Causal inference is handled separately by inference_HMM() using native
@@ -1447,7 +1576,7 @@ def fit_HMM(y, params, n_iter_em=50, seed=None):
     # --- Synthesize emissions namespace from observations (no info loss) ---
     mus          = np.asarray(mdl.observations.mus,     dtype=float)   # (K, N)
     sigmasq      = np.asarray(mdl.observations.sigmasq, dtype=float)   # (K, N)
-    inv_etas     = np.log(1.0 / np.clip(sigmasq, 1e-12, None))         # (K, N) == log(1/var_k)
+    inv_etas     = np.log(np.clip(sigmasq, 1e-12, None))               # (K, N) == log(var_k)
 
     class _EmissionsShim: pass
     em = _EmissionsShim()
@@ -1507,7 +1636,7 @@ def fit_HMM(y, params, n_iter_em=50, seed=None):
 #   consumers see a uniform emissions-style namespace:
 #       Cs       = As                      (K, N, N)  <-- VAR(1) matrix
 #       ds       = bs                      (K, N)     <-- per-regime intercept
-#       inv_etas = log(1 / sigmasq)        (K, N)     <-- diagonal innovation var
+#       inv_etas = log(sigmasq)            (K, N)     <-- diagonal innovation var
 #     NO information loss (diagonal covariance by construction).
 #   most_likely_states(x, y), expected_states(x, y, mask=...), and
 #   _make_variational_posterior are shimmed to match the rSLDS call signatures.
@@ -1582,7 +1711,7 @@ def fit_AR_HMM(y, params, n_iter_em=50, seed=None):
     As_obs   = np.asarray(mdl.observations.As,      dtype=float)    # (K, N, N)
     bs_obs   = np.asarray(mdl.observations.bs,      dtype=float)    # (K, N)
     sigmasq  = np.asarray(mdl.observations.sigmasq, dtype=float)    # (K, N)
-    inv_etas = np.log(1.0 / np.clip(sigmasq, 1e-12, None))          # (K, N)
+    inv_etas = np.log(np.clip(sigmasq, 1e-12, None))                # (K, N)
 
     class _EmissionsShim: pass
     em = _EmissionsShim()
@@ -1624,8 +1753,8 @@ def fit_AR_HMM(y, params, n_iter_em=50, seed=None):
 # fit_SLDS — plain switching LDS (HMM-style gate), unrestricted EM
 #
 # Identical structure to fit_rSLDS, three substantive changes:
-#   1. transitions="standard"           (was "recurrent_only")
-#   2. drop the Rs / r / Ws init lines  (StandardTransitions has none)
+#   1. transitions="standard"
+#   2. drop the Rs / r / Ws init lines  (StationaryTransitions has none)
 #   3. init log_Ps from k-means label transitions (Laplace-smoothed) so EM
 #      starts from a data-informed gate instead of the ssm uniform default.
 # ============================================================================
@@ -1643,17 +1772,13 @@ def fit_SLDS(y, params, n_iter_em=50, seed=None):
     K = params["n_regimes"]
     single_subspace = params["single_subspace"]
 
-    def safe_log_inv(var, lo=1e-6, hi=1e6):
+    def safe_log_var(var, lo=1e-6, hi=1e6):
         var = np.nan_to_num(var, nan=hi, posinf=hi, neginf=hi)
         var = np.clip(var, lo, hi)
-        return np.log(1.0 / var)
+        return np.log(var)
 
     var = np.var(y, 0, keepdims=True)
-    log_inv = safe_log_inv(var)
-
-    if K is None:
-        K, cluster_stats = fit_kmeans(y, Ks=[2, 3, 4], display=False)
-        print(cluster_stats)
+    log_var = safe_log_var(var)
 
     mdl = ssm.SLDS(N, K, D,
                    transitions="standard",
@@ -1665,7 +1790,7 @@ def fit_SLDS(y, params, n_iter_em=50, seed=None):
         # Same bypass as fit_rSLDS — ssm.SLDS.initialize fails when D*Keff > N.
         # The `D >= N` clause also covers single_subspace K=1 with N == D, where
         # ssm's PCA initializer sets noise_variance_ = 0 -> inv_etas = log(0).
-        # See ssm_init_note.md. Identical machinery minus the recurrent-gate
+        # Identical machinery minus the recurrent-gate
         # (Rs / r / Ws) lines and plus a label-counts log_Ps initialiser.
         mdl.init_state_distn.log_pi0 = np.log(np.full(K, 1.0 / K))
         mdl.dynamics.mu_init = np.zeros((K, D))
@@ -1728,11 +1853,11 @@ def fit_SLDS(y, params, n_iter_em=50, seed=None):
         if single_subspace:
             mdl.emissions.Cs = np.eye(N, D)[None, :, :]
             mdl.emissions.ds = np.zeros((1, N))
-            mdl.emissions.inv_etas = log_inv
+            mdl.emissions.inv_etas = log_var
         else:
             mdl.emissions.Cs = np.tile(np.eye(N, D), (K, 1, 1))
             mdl.emissions.ds = np.zeros((K, N))
-            mdl.emissions.inv_etas = np.tile(log_inv, (K, 1))
+            mdl.emissions.inv_etas = np.tile(log_var, (K, 1))
     else:
         mdl.initialize(y)
 
@@ -1802,7 +1927,8 @@ def fit_SLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
       2. Dynamics   : per-regime (A_k, b_k, sigmasq_k) from within-cluster moments.
       3. Gate       : log_Ps = log(Laplace-smoothed transition counts of labels).
 
-    Legacy EM knobs are accepted for signature compatibility and ignored.
+    n_iter_em, lam_dyn, lam_trn, delta, enforce_diag_A and d_mask are unused
+    (accepted for signature parity).
     """
     if seed is not None:
         np.random.seed(seed)
@@ -1833,22 +1959,22 @@ def fit_SLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
         emissions="gaussian",
         single_subspace=True,)
 
-    # learn the free factor loadings closed-form (fund/factor2: mask all-zero
-    # -> C returned unchanged, stays locked). Fixes the all-zero return loading.
+    # learn the free factor loadings closed-form (fund*: mask all-zero
+    # -> C returned unchanged, stays locked).
     C = _estimate_masked_loadings(C, d, y, C_mask)
-
-    obs_var = np.var(y, axis=0)
-    obs_var = np.clip(np.nan_to_num(obs_var, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
-    inv_etas = np.tile(np.log(1.0 / obs_var)[None, :], (K, 1))
-    mdl.emissions.Cs = C[None, :, :]
-    mdl.emissions.ds = d[None, :]
-    mdl.emissions.inv_etas = inv_etas
 
     # latent proxy x = C^+(y - d)
     U_svd, s_svd, Vt_svd = np.linalg.svd(C, full_matrices=False)
     s_inv = np.where(s_svd > 1e-8, 1.0 / s_svd, 0.0)
     C_pinv = (Vt_svd.T * s_inv) @ U_svd.T
     x_proxy = (y - d) @ C_pinv.T
+
+    # observation noise = variance of y unexplained by the latent proxy
+    obs_var = _residual_obs_var(y, C, d, x_proxy)
+    inv_etas = np.tile(np.log(obs_var)[None, :], (K, 1))
+    mdl.emissions.Cs = C[None, :, :]
+    mdl.emissions.ds = d[None, :]
+    mdl.emissions.inv_etas = inv_etas
 
     # ----- stage 1: k-means on [level, vol] features (identical to rSLDS_restricted)
     vol_feat = np.zeros((T, D))
@@ -1894,7 +2020,7 @@ def fit_SLDS_restricted(y, params, C=None, d=None, n_iter_em=10, seed=None,
     for d_idx, mode in enumerate(b_pattern):
         if mode == "zero":
             bs[:, d_idx] = 0.0
-    sigmasq = np.maximum(cluster_vars, q_min)
+    sigmasq = _innovation_var(cluster_vars, rho, q_min)   # innovation variance
     As = np.zeros((K, D, D))
     for k in range(K):
         np.fill_diagonal(As[k], np.clip(rho[k], -0.999, 0.999))

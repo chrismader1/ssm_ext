@@ -3,8 +3,8 @@
 Regime-model extensions to [lindermanlab/ssm](https://github.com/lindermanlab/ssm).
 
 Provides uniform fit wrappers and causal filters for rSLDS, SLDS, HMM, and
-AR-HMM models, restricted-EM variants of rSLDS and SLDS, sticky (persistence-
-biased) transition models, h-step conditional predictive log-likelihood
+AR-HMM models, restricted EM for the rSLDS (`transition_kind`="recurrent" |
+"standard"; the fixed-transition SLDS is "standard"), sticky (persistence-biased) transition models, h-step conditional predictive log-likelihood
 (CPLL) scoring for the rSLDS-vs-SLDS state-dependence test, and generic
 regime-evaluation utilities. Domain-agnostic.
 
@@ -26,25 +26,19 @@ from ssm_ext import (
 
     # Causal (forward-only) inference and predictive scoring
     inference_rSLDS, inference_SLDS, inference_HMM, inference_ARHMM,
-    filter_states_causal, causal_cpll_SLDS,
+    causal_cpll_SLDS,
 
     # h-step CPLL and the rSLDS-vs-SLDS state-dependence test (Test 3)
     causal_cpll_h, fit_null_transitions, t3_pair_scores,
 
     # Evaluation (synthetic + actual data)
-    evaluate_regimes_synthetic, evaluate_regimes_synthetic_kreg,
-    evaluate_regimes_actual,
+    evaluate_regimes_synthetic, evaluate_regimes_actual,
 
     # Bounds and diagnostics
     max_cpll_causal_bound, compute_stability_margin,
 
     # Parameter utilities
-    print_rSLDS_matrices, get_rSLDS_params, get_rSLDS_args,
-    compute_required_w, compute_R_r_from_latents, compute_R_r_from_soft_probs,
-    infer_params_from_model, extract_params_records,
-
-    # Initialisation
-    fit_kmeans,
+    print_rSLDS_matrices, extract_params_records,
 )
 ```
 
@@ -53,16 +47,20 @@ from ssm_ext import (
 - **Uniform fit API**: `fit_rSLDS`, `fit_SLDS`, `fit_HMM`, `fit_AR_HMM` all
   return the same `(xhat, zhat, elbo, q, mdl)` tuple so downstream code is
   model-agnostic.
-- **Restricted EM** (`fit_rSLDS_restricted`, `fit_SLDS_restricted`): fits with
-  fixed-or-masked `C, d` emission matrices for interpretable,
-  identification-constrained models.
+- **Restricted fits** with fixed-or-masked `C, d` emission matrices for
+  interpretable, identification-constrained models: closed-form
+  `fit_rSLDS_restricted` / `fit_SLDS_restricted`, and the EM fitter
+  `fit_rSLDS_restricted_em(transition_kind="recurrent" | "standard")`, whose
+  `"standard"` setting is the fixed-transition SLDS.
 - **Sticky transitions** (`StickyRecurrent`, `StickyRecurrentOnly`,
   `StickyStandard` in `fit.py`): a fixed additive offset `kappa` on the
   self-transition logits (Fox et al. sticky HDP-HMM), on top of the `ssm`
   recurrent / standard transition models.
-- **Causal filters** (`inference_rSLDS` / `_HMM` / `_ARHMM`): strictly
-  forward-only IMM / alpha-recursion filters. No look-ahead. Returns xhat,
-  zhat, gamma, cpll, cpll_oos, and a diagonal-Gaussian upper bound max_cpll.
+- **Causal inference**: `inference_rSLDS` / `_SLDS` give out-of-sample labels
+  from expanding-window smoothing (the label for day t is the last label of the
+  smoother on y[0:t], so no look-ahead); `inference_HMM` / `_ARHMM` use a forward
+  filter. One-step CPLL comes from a forward (GPB1) filter. Returns xhat, zhat,
+  gamma, cpll, cpll_oos, max_cpll, mdl.
 - **h-step CPLL and Test 3** (`causal_cpll_h`, `t3_pair_scores`): out-of-sample
   h-step conditional predictive log-likelihood of a fitted rSLDS and of its
   matched SLDS (same dynamics and emissions, state-independent transitions),
@@ -75,8 +73,9 @@ from ssm_ext import (
 
 If you use this code, please cite:
 
-> Mader, C. (2026). *Unsupervised Financial Regime Detection with Recurrent
-> Switching Linear Dynamical Systems.* Johns Hopkins University.
+> Mader, C. (2026). *Regime-Switching Dynamics in Financial Markets: A
+> Restricted rSLDS Framework with Out-of-Sample Validation.* Johns Hopkins
+> University.
 > [paper link / SSRN link].
 
 ## Related packages

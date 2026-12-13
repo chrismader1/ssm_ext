@@ -1,10 +1,6 @@
 # params.py
 
-import inspect
 import numpy as np
-import pandas as pd
-import ssm
-from scipy.optimize import minimize
 import json
 from scipy.special import logsumexp
 
@@ -16,10 +12,10 @@ def print_rSLDS_matrices(model, restricted=False, dt=None, latent_names=None):
     print("\n========== FITTED MODEL ==========\n")
 
     def pmat(arr, label, semantic_key):
-        # Shape strings chosen to MATCH the OLD function exactly:
+        # Shape strings for the printed header:
         semantic_shape_str = {
             "Cs": "(K, N, D)",
-            "ds": "(K, N)",        # IMPORTANT: match OLD (was (N, K) in the newer draft)
+            "ds": "(K, N)",
             "inv_etas": "(K, N)",
             "As": "(K, D, D)",
             "bs": "(K, D)",
@@ -28,7 +24,6 @@ def print_rSLDS_matrices(model, restricted=False, dt=None, latent_names=None):
             "r": "(K,)",
             "log_Ps": "(K, K)",
         }[semantic_key]
-        # IMPORTANT: two spaces after label to match OLD
         print(f"{label}  {semantic_shape_str} = {arr.shape}")
         K = arr.shape[0]
         if arr.ndim == 3:
@@ -38,13 +33,11 @@ def print_rSLDS_matrices(model, restricted=False, dt=None, latent_names=None):
                 line = ""
                 for k in range(K):
                     row_str = " ".join(f"{arr[k, r, c]: .4f}" for c in range(cols))
-                    # IMPORTANT: four spaces between blocks to match OLD
                     line += f"[{row_str}]    "
                 print(line)
         elif arr.ndim == 2:
             for k in range(K):
                 row_str = " ".join(f"{arr[k, c]: .4f}" for c in range(arr.shape[1]))
-                # IMPORTANT: four spaces and no trailing newline until after loop, to match OLD
                 print(f"[{row_str}]", end="    ")
             print()
         elif arr.ndim == 1:
@@ -100,7 +93,7 @@ def print_rSLDS_matrices(model, restricted=False, dt=None, latent_names=None):
         print(f"Regime {k}:  {eqn}")
     print("\n")
 
-    # If restricted==False, we exactly matched OLD; stop here.
+    # Restricted-only extras below.
     if not restricted:
         return
 
@@ -143,230 +136,6 @@ def print_rSLDS_matrices(model, restricted=False, dt=None, latent_names=None):
         print()
 
 
-def get_rSLDS_params(model, include_values=False):
-
-    # Example: params_dict = get_model_params(mdl, include_values=False)
-
-    seen = set()
-    out = {}
-
-    def visit(obj, prefix=""):
-        obj_id = id(obj)
-        if obj_id in seen:
-            return
-        seen.add(obj_id)
-
-        if isinstance(obj, (int, float, str, bool, type(None))):
-            if include_values:
-                print(f"{prefix}: scalar\n{obj}\n")
-            else:
-                print(f"{prefix}: scalar")
-            out[prefix] = obj
-
-        elif isinstance(obj, np.ndarray):
-            if include_values:
-                print(f"{prefix}: {obj.shape}\n{obj}\n")
-            else:
-                print(f"{prefix}: {obj.shape}")
-            out[prefix] = obj
-
-        elif isinstance(obj, (list, tuple)):
-            print(f"{prefix}: list[{len(obj)}]")
-            for i, item in enumerate(obj):
-                visit(item, f"{prefix}[{i}]")
-
-        elif isinstance(obj, dict):
-            print(f"{prefix}: dict[{len(obj)}]")
-            for k, v in obj.items():
-                visit(v, f"{prefix}.{k}")
-
-        else:
-            for attr in dir(obj):
-                if attr.startswith("_") or attr == "params":
-                    continue
-                try:
-                    val = getattr(obj, attr)
-                    visit(val, f"{prefix}.{attr}" if prefix else attr)
-                except Exception:
-                    continue
-
-    def collect_params(component, label):
-        if hasattr(component, "parameters"):
-            for k, v in component.parameters.items():
-                key = f"{label}.{k}"
-                if include_values:
-                    print(f"{key}: {v.shape}\n{v}\n")
-                else:
-                    print(f"{key}: {v.shape}")
-                out[key] = v
-
-    # Traverse full model
-    visit(model)
-
-    # Add labeled parameter blocks
-    collect_params(model.transitions, "transitions")
-    collect_params(model.dynamics, "dynamics")
-    collect_params(model.emissions, "emissions")
-    collect_params(model.init_state_distn, "init_state_distn")
-
-    return out
-
-
-def get_rSLDS_args():
-    
-    import inspect
-    
-    sig = inspect.signature(ssm.SLDS.__init__)
-    print("SLDS.__init__ parameters:\n")
-    for name, param in sig.parameters.items():
-        print(f"{name} : {param}")
-    
-    def print_constructor_params(obj, name, depth=0):
-        indent = "  " * depth
-        cls = obj.__class__
-        print(f"\n{indent}{name} ({cls.__name__}) constructor:")
-        sig = inspect.signature(cls.__init__)
-        for pname, param in sig.parameters.items():
-            if pname != "self":
-                print(f"{indent}  {pname}: {param}")
-    
-            # Check if param is a class itself (e.g. a submodule), recurse
-            try:
-                attr = getattr(obj, pname)
-                if hasattr(attr, '__class__') and not isinstance(attr, (int, float, str, list, tuple, dict, type(None))):
-                    print_constructor_params(attr, f"{name}.{pname}", depth + 1)
-            except Exception:
-                continue  # skip inaccessible attributes
-    
-    
-    # Instantiate a model with valid components
-    mdl = ssm.SLDS(N=2, K=2, D=2,
-                   transitions="recurrent_only",
-                   dynamics="diagonal_gaussian",
-                   emissions="gaussian",
-                   single_subspace=True)
-    
-    # Recurse into submodules
-    print_constructor_params(mdl, "SLDS")
-    print_constructor_params(mdl.transitions, "Transitions")
-    print_constructor_params(mdl.dynamics, "Dynamics")
-    print_constructor_params(mdl.emissions, "Emissions")
-
-
-def compute_required_w(sigma, dt, confidence=0.95):
-
-    # Note: compute_required_w is analytical, compute_R_r_from_latents is data-driven.
-    
-    """
-    Compute w such that the softmax transition assigns the correct regime 
-    with given probability for a 1-σ move (i.e., signal magnitude = σ√dt).
-
-    Parameters:
-    - sigma: std of the signal (e.g., Δlog(price) or Δlog(EPS))
-    - dt: time increment
-    - confidence: desired classification confidence (e.g., 0.95)
-
-    Returns:why 
-    - required value of w
-    """
-    logit_margin = np.log(confidence / (1.0 - confidence))
-    typical = sigma * np.sqrt(dt)
-    w = logit_margin / (2.0 * typical)
-    return w
-
-
-def compute_R_r_from_latents(x, z, K=2):
-    """
-    Fit softmax transition parameters (R, r) from latent data and regime labels.
-    """
-
-    from sklearn.linear_model import LogisticRegression
-
-    # Guard against trivial case: all z same
-    if len(np.unique(z)) < 2:
-        # Force balanced fake labels for logistic fit
-        z[:len(z)//2] = 0
-        z[len(z)//2:] = 1
-
-    clf = LogisticRegression(fit_intercept=True)
-    clf.fit(x, z)
-    w = clf.coef_[0]
-    b = clf.intercept_[0]
-
-    Rs = np.stack([w, -w])       # shape (K=2, D)
-    r = np.array([b, -b])        # shape (K=2,)
-
-    return Rs, r
-
-def compute_R_r_from_soft_probs(x, Ez, K):
-    """
-    x  : (T-1, D) latent states x_{t-1}
-    Ez : (T-1, K) posterior P(z_t = k), we use Ez[:,1] as soft label
-    K  : number of regimes (assume 2)
-    """
-    assert K == 2, "Only supports binary case"
-    x = np.asarray(x)
-    y_soft = Ez[:, 1]  # target: P(z_t = 1)
-
-    T, D = x.shape
-    X_aug = np.hstack([x, np.ones((T, 1))])  # shape (T, D+1)
-
-    def loss(w_aug):
-        logits = X_aug @ w_aug       # shape (T,)
-        probs = 1 / (1 + np.exp(-logits))
-        eps = 1e-8
-        ce = - y_soft * np.log(probs + eps) - (1 - y_soft) * np.log(1 - probs + eps)
-        return np.mean(ce)
-
-    w0 = np.zeros(D + 1)
-    res = minimize(loss, w0, method='L-BFGS-B')
-    w_aug = res.x
-
-    w, b = w_aug[:-1], w_aug[-1]
-    Rs = np.stack([w, -w])
-    r = np.array([b, -b])
-    return Rs, r
-
-
-def infer_params_from_model(model, mu_true, sigma_true, sigma_diff_true, dt=1/252):
-    
-    """
-    Return a DataFrame with estimated and true drift/volatility (continuous time)
-    for each regime of a 1-D two-regime rSLDS.
-
-    Parameters
-    ----------
-    model : rSLDS object (fit with K=2, D=N=1)
-    mu_true : float                      # absolute drift used in generator
-    sigma_true : float                   # centre volatility in generator
-    sigma_diff_true : float              # sigma_up − sigma_down in generator
-    dt : float                           # data time step (default 1/252)
-    """
-    # estimated continuous-time drift & vol -------------------------------
-    A  = model.dynamics.As[:, 0, 0]
-    b  = model.dynamics.bs[:, 0]
-    s2 = model.dynamics.sigmasq[:, 0]
-
-    mu_c_est  = b / (1 - A) / dt
-    sig_c_est = np.sqrt(s2 / (1 - A**2)) / np.sqrt(dt)
-
-    # true values as used in generate_synthetic_data ----------------------
-    drift_actual = np.array([-mu_true,  mu_true])              # regime 0/1
-    vol_actual   = np.array([sigma_true + sigma_diff_true/2,   # regime 0
-                             sigma_true - sigma_diff_true/2])  # regime 1
-
-    # pack and return -----------------------------------------------------
-    df = pd.DataFrame({
-        "drift_est"   : mu_c_est,
-        "vol_est"     : sig_c_est,
-        "drift_actual": drift_actual,
-        "vol_actual"  : vol_actual,
-    })
-    df = df.set_index(pd.Index([0, 1], name="regime"))
-    print(df)
-
-
-# --- moved from ssm_trading.gridsearch: single source for model param extraction ---
 def extract_params_records(model, model_type, K, D, N, batch_id):
     """
     Extract per-regime fitted parameters from a fitted model into a list of
@@ -375,9 +144,10 @@ def extract_params_records(model, model_type, K, D, N, batch_id):
 
     Returns: list of K dicts, each with keys
         regime, model_type,
-        rho, A_full, b, mu, sigmasq, Rs, r, Cs, ds,  (rSLDS-applicable; HMM/AR-HMM -> NaN)
-        A_obs, b_obs,                          (AR-HMM-applicable; rSLDS/HMM -> NaN)
-        transition_self, log_pi0
+        rho, A_full, b, mu, sigmasq, Rs, r, Cs, ds, inv_etas,
+                                               (rSLDS/SLDS-applicable; HMM/AR-HMM -> None/NaN)
+        A_obs, b_obs,                          (AR-HMM-applicable; others -> None)
+        transition_self, log_pi0, log_Ps
     Variable-length values are JSON-encoded strings.
     """
     out = []
@@ -388,16 +158,19 @@ def extract_params_records(model, model_type, K, D, N, batch_id):
         As       = np.asarray(model.dynamics.As,      dtype=float)   # (K, D, D)
         bs       = np.asarray(model.dynamics.bs,      dtype=float)   # (K, D)
         sigmasq  = np.asarray(model.dynamics.sigmasq, dtype=float)   # (K, D)
-        Rs       = np.asarray(model.transitions.Rs,   dtype=float)   # (K, D)
+        # Rs exists only on recurrent transition classes; a restricted fit with
+        # transition_kind="standard" (fixed-transition SLDS) has none.
+        _Rs_attr = getattr(model.transitions, "Rs", None)
+        Rs       = (np.asarray(_Rs_attr, dtype=float) if _Rs_attr is not None
+                    else np.full((K, As.shape[1]), np.nan))              # (K, D)
         # transition family: recurrent_only carries r (gate bias); the full
         # recurrent class carries log_Ps (+ kappa). Read both defensively.
         _r_attr  = getattr(model.transitions, "r", None)
         r_vec    = (np.asarray(_r_attr, dtype=float) if _r_attr is not None
                     else np.full(K, np.nan))
-        # The EFFECTIVE matrix, asked of the transition class rather than
-        # reconstructed from .kappa here. Where kappa sits differs by class --
-        # applied on top of log_Ps every step, or already folded into log_Ps by
-        # a prior during fitting -- and only the class knows which.
+        # EFFECTIVE matrix from the class: Sticky*.effective_log_Ps folds the
+        # additive kappa into log_Ps; plain ssm classes give normalised log_Ps;
+        # recurrent_only gives None.
         lp_eff = effective_log_Ps(model.transitions, K)
         Cs       = np.asarray(model.emissions.Cs,     dtype=float)   # (1,N,D) or (K,N,D)
         ds       = np.asarray(model.emissions.ds,     dtype=float)   # (1,N) or (K,N)
@@ -418,13 +191,13 @@ def extract_params_records(model, model_type, K, D, N, batch_id):
                 "regime":          int(k),
                 "model_type":      model_type,
                 "rho":             json.dumps(rho_k.tolist()),
-                # Full transition matrix. `rho` is only the diagonal, which is
+                # Full dynamics matrix A_k. `rho` is only the diagonal, which is
                 # lossless ONLY for fits that enforce diagonal dynamics (the
                 # *_restricted paths). Unrestricted fit_rSLDS / fit_SLDS pass
                 # dynamics="diagonal_gaussian", which constrains the process
-                # NOISE, not A, so off-diagonals appear after the first M-step
-                # and were previously discarded -- making those fits
-                # unreconstructable from this file. D <= 4, so this is cheap.
+                # NOISE, not A, so off-diagonals appear after the first M-step;
+                # the full matrix is stored so those fits remain
+                # reconstructable from this file. D <= 4, so this is cheap.
                 "A_full":          json.dumps(As[k].tolist()),
                 "b":               json.dumps(b_k.tolist()),
                 "mu":              json.dumps(mu_k.tolist()),
@@ -468,13 +241,13 @@ def extract_params_records(model, model_type, K, D, N, batch_id):
                 "regime":          int(k),
                 "model_type":      model_type,
                 "rho":             json.dumps(rho_k.tolist()),
-                # Full transition matrix. `rho` is only the diagonal, which is
+                # Full dynamics matrix A_k. `rho` is only the diagonal, which is
                 # lossless ONLY for fits that enforce diagonal dynamics (the
                 # *_restricted paths). Unrestricted fit_rSLDS / fit_SLDS pass
                 # dynamics="diagonal_gaussian", which constrains the process
-                # NOISE, not A, so off-diagonals appear after the first M-step
-                # and were previously discarded -- making those fits
-                # unreconstructable from this file. D <= 4, so this is cheap.
+                # NOISE, not A, so off-diagonals appear after the first M-step;
+                # the full matrix is stored so those fits remain
+                # reconstructable from this file. D <= 4, so this is cheap.
                 "A_full":          json.dumps(As[k].tolist()),
                 "b":               json.dumps(b_k.tolist()),
                 "mu":              json.dumps(mu_k.tolist()),
@@ -545,4 +318,4 @@ def extract_params_records(model, model_type, K, D, N, batch_id):
             })
         return out
 
-    raise ValueError(f"_extract_params_records: unsupported model_type {model_type!r}")
+    raise ValueError(f"extract_params_records: unsupported model_type {model_type!r}")

@@ -42,19 +42,15 @@ def effective_log_Ps(transitions, K):
     or None for a gate that carries no stationary matrix.
 
     Where the sticky weight kappa sits is a property of the transition class,
-    not of the caller. A class that applies kappa on top of `log_Ps` at every
-    step must fold it in here; a class whose kappa acted through a prior during
-    fitting must NOT, because it is already inside the fitted `log_Ps`. Reading
-    `.kappa` and adding `kappa * I` assumes the first scheme and silently
-    double-counts under the second.
-
-    So: ask the class. Any transitions object may expose
+    not of the caller: the sticky classes in fit.py add kappa on top of
+    `log_Ps` at every step and fold it in here. So: ask the class. Any transitions object may expose
 
         effective_log_Ps() -> (K, K) array | None
 
     and this helper defers to it. Objects without that method are plain ssm
-    transition classes carrying no stickiness at all -- every unrestricted fit
-    is in this case -- for which the effective matrix is just the normalised
+    transition classes carrying no stickiness at all -- unrestricted fits and
+    restricted fits with sticky_kappa=None -- for which the effective matrix is
+    just the normalised
     `log_Ps`.
     """
     import numpy as _np

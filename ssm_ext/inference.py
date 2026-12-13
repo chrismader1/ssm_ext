@@ -2,6 +2,7 @@
 
 import numpy as np
 from scipy.special import logsumexp
+from scipy.optimize import minimize_scalar
 from ._utils import _lse, _mvn_logpdf, effective_log_Ps
 from .bounds import max_cpll_causal_bound
 
@@ -10,159 +11,104 @@ from .bounds import max_cpll_causal_bound
 # rSLDS Inference
 # ---------------------------------------------------------------
 
-def inference_rSLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False):
-    
-    """
-    OOS inference for a fitted rSLDS in one of two modes.
+def _transition_kind(mdl):
+    """'recurrent' (log_Ps + Rs), 'recurrent_only' (Rs + r) or 'standard'."""
+    tr = mdl.transitions
+    if hasattr(tr, "Rs") and hasattr(tr, "log_Ps"):
+        return "recurrent"
+    if hasattr(tr, "Rs") and hasattr(tr, "r"):
+        return "recurrent_only"
+    return "standard"
 
-    inference_mode="online" (default for deployable backtests):
-      Strictly causal cadence-stepped expanding-window smoothed inference.
-      At each decision point t_d, smooth on y[0:t_d] and broadcast the
-      rightmost label across the next `cadence` days. No look-ahead.
 
-    inference_mode="smoothed" (for benchmarking / model comparison):
-      Single structured-meanfield smoothed inference on the OOS block
-      y[T_train:T]. Each OOS day's label uses past AND future data within
-      the OOS block — leaks future information. Use only for comparing model
-      classes (rSLDS vs HMM) under identical evaluation protocol; do not
-      interpret resulting CAGR as live-trading return.
+def _causal_inference(mdl, y, T_train, cadence, train_states=None):
+    """Shared core of inference_rSLDS / inference_SLDS.
 
-    Inference pattern (online mode):
-      1. Training portion (t = 0 .. T_train - 1):
-         single smoothed inference call on y[0:T_train]. Training labels are
-         in-sample by design — smoothing here is fine.
-      2. OOS portion (t = T_train .. T - 1):
-         walk forward in steps of `cadence`. At each decision point t_d, run
-         smoothed inference on y[0:t_d] and take the rightmost result
-         (xhat[t_d - 1], zhat[t_d - 1], gamma[t_d - 1]) — strictly causal,
-         only past data observed. Broadcast that decision across the next
-         `cadence` days (or up to T - 1).
-      3. CPLL (diagnostic, look-ahead-acceptable):
-         single smoothed inference on the full y[0:T] sequence at the end,
-         used only for the cpll number (matches old rSLDS.py behaviour).
-
-    Special case: if T_train >= T or T_train + cadence > T (i.e. there is no
-    OOS portion to expand), the function performs a single smoothed inference
-    on the full y[0:T] and returns those quantities directly. This is the
-    clean path for the synthetic pipelines and the post-loop CPLL call in
-    gridsearch_actual.
-
-    Parameters
-    ----------
-    px : pd.Series
-        Price series (only its length is used; passed for parity with other
-        inference signatures).
-    mdl : fitted ssm.SLDS
-    y : np.ndarray, shape (T, N) or (T,)
-    T_train : int
-        Length of the training portion. Indices [0, T_train) are treated as
-        in-sample. Indices [T_train, T) are OOS and inferred causally via
-        expanding windows.
-    cadence : int
-        Number of OOS days per expanding-window decision point. cadence=1
-        infers each OOS day from its own expanding window. cadence=5 infers
-        every 5th OOS day and broadcasts forward.
-    dt, display : kept for parity with old signature; unused here.
-
-    Returns
-    -------
-    {xhat, zhat, gamma, cpll, max_cpll, mdl}
+    One pass of the causal GPB1 filter (causal_cpll_h, h = 1) gives the CPLL
+    and, at every t, the filtered regime probabilities p(z_t | y_0..t) and the
+    collapsed filtered latent mean.
+      * OOS (t >= T_train): the decision for a block starting at day t uses
+        the filtered state at t - 1 (data up to t - 1 only), held for
+        `cadence` days. Strictly causal.
+      * Training portion (t < T_train): the fit's own posterior when given
+        (train_states = (xhat, zhat, gamma) on y[:T_train]); otherwise the
+        filtered values at t.
     """
     y = np.asarray(y, dtype=float)
     if y.ndim == 1:
         y = y[:, None]
-    T, N = y.shape
+    T = y.shape[0]
     T_train = int(T_train)
     cadence = int(cadence)
     assert cadence >= 1, f"cadence must be >= 1, got {cadence}"
     assert 0 <= T_train <= T, f"T_train={T_train} out of range for T={T}"
-
     K = int(mdl.K)
-    D = int(mdl.D)
 
-    # --- helper: single smoothed inference on y_window, return rightmost-bar quantities + full gamma ---
-    def _smooth(y_window):
-        Tw = y_window.shape[0]
-        Fs = getattr(mdl.emissions, "Fs", [])
-        D_in = Fs[0].shape[1] if len(Fs) else 0
-        inputs = np.zeros((Tw, D_in))
-        mask = np.ones_like(y_window, dtype=bool)
-        q = mdl._make_variational_posterior(
-            variational_posterior="structured_meanfield",
-            datas=[y_window], inputs=[inputs], masks=[mask], tags=[None],
-            method="smf",
-        )
-        x_smooth = q.mean_continuous_states[0]                  # (Tw, D)
-        z_smooth = mdl.most_likely_states(x_smooth, y_window)   # (Tw,)
-        g_smooth, *_ = mdl.expected_states(x_smooth, y_window, mask=mask)  # (Tw, K)
-        return x_smooth, z_smooth, g_smooth
+    kind = _transition_kind(mdl)
+    log_Ps = effective_log_Ps(mdl.transitions, K) if kind == "standard" else None
+    cpll, cpll_oos, g_f, m_f = causal_cpll_h(
+        mdl, y, T_train, h=1, transition_kind=kind, log_Ps=log_Ps,
+        return_filter=True)
 
-    # --- short-circuit: no OOS expansion needed (T_train covers everything, or no room for one cadence step) ---
-    if T_train >= T or (T_train + cadence) > T:
-        x_full, z_full, g_full = _smooth(y)
-        max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
-        # true causal one-step predictive log-likelihood.
-        cpll, cpll_oos = causal_cpll_rSLDS(mdl, y, T_split=T_train)
-        return {"xhat": x_full, "zhat": z_full.astype(int), "gamma": g_full,
-                "cpll": float(cpll), "cpll_oos": float(cpll_oos),
-                "max_cpll": float(max_cpll), "mdl": mdl}
+    xhat = m_f.copy()
+    gamma = g_f.copy()
+    zhat = np.argmax(g_f, axis=1).astype(int)
 
-    # --- training portion: one smoothed call on y[0:T_train] ---
-    xhat  = np.zeros((T, D))
-    zhat  = np.zeros(T,  dtype=int)
-    gamma = np.zeros((T, K))
+    if train_states is not None and T_train > 0:
+        x_tr, z_tr, g_tr = train_states
+        assert len(z_tr) == T_train, (
+            f"train_states length {len(z_tr)} != T_train {T_train}")
+        xhat[:T_train] = np.asarray(x_tr, dtype=float)
+        zhat[:T_train] = np.asarray(z_tr, dtype=int)
+        gamma[:T_train] = np.asarray(g_tr, dtype=float)
 
-    if T_train > 0:
-        x_tr, z_tr, g_tr = _smooth(y[:T_train])
-        xhat[:T_train]  = x_tr
-        zhat[:T_train]  = z_tr.astype(int)
-        gamma[:T_train] = g_tr
-
-    # --- OOS portion: expanding-window smoothed inference at each decision point ---
-    # Decision points: t_d = T_train + cadence, T_train + 2*cadence, ...
-    # At t_d we run _smooth(y[0:t_d]) and use the result at index (t_d - 1) to
-    # populate days [t_d - cadence, ..., t_d - 1] (the cadence days BEFORE t_d).
-    # Then on the final segment we run one extra smoothed call to fill any tail.
-
-    # Walk forward across OOS in cadence-sized blocks.
-    # Block i ends at decision point t_d_i = T_train + (i+1)*cadence.
-    # The block covers days [T_train + i*cadence, T_train + (i+1)*cadence) — its
-    # decision is taken at the start of that block (with knowledge of data up to
-    # that start), and the resulting weight is held for `cadence` days.
-    #
-    # Convention: decision at block start uses _smooth(y[0:block_start])
-    # — strictly causal, no future leakage.
-    block_start = T_train
+    block_start = max(T_train, 1)
     while block_start < T:
         block_end = min(block_start + cadence, T)
-        # Decision at block_start: smooth on y[0:block_start], take rightmost result.
-        # block_start guaranteed >= 1 here since T_train >= 0 and we guarded T_train >= T above.
-        x_d, z_d, g_d = _smooth(y[:block_start])
-        # rightmost label at index block_start - 1 of the smoothed window
-        x_decision = x_d[-1]
-        z_decision = int(z_d[-1])
-        g_decision = g_d[-1]
-        # broadcast across [block_start, block_end)
-        xhat[block_start:block_end]  = x_decision  # broadcast row across rows
-        zhat[block_start:block_end]  = z_decision
-        gamma[block_start:block_end] = g_decision
+        xhat[block_start:block_end] = m_f[block_start - 1]
+        gamma[block_start:block_end] = g_f[block_start - 1]
+        zhat[block_start:block_end] = int(np.argmax(g_f[block_start - 1]))
         block_start = block_end
 
-    # --- CPLL (true causal one-step predictive log-likelihood) ---
-    cpll, cpll_oos = causal_cpll_rSLDS(mdl, y, T_split=T_train)
     max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
-
     return {"xhat": xhat, "zhat": zhat, "gamma": gamma,
             "cpll": float(cpll), "cpll_oos": float(cpll_oos),
             "max_cpll": float(max_cpll), "mdl": mdl}
 
 
+def inference_rSLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False,
+                    train_states=None):
+    """
+    OOS inference for a fitted rSLDS: strictly causal and cadence-stepped,
+    from the causal GPB1 switching filter (see _causal_inference). The label
+    and regime probabilities for an OOS day t are the filtered values given
+    data up to t - 1. CPLL: causal one-step predictive log-likelihood of the
+    same filter; cpll_oos sums t >= T_train.
+
+    Parameters
+    ----------
+    mdl : fitted ssm.SLDS
+    y : np.ndarray, shape (T, N) or (T,)
+    T_train : int, length of the training (in-sample) portion
+    cadence : int, OOS days per decision (labels held between decisions)
+    train_states : optional (xhat, zhat, gamma) of the fit's posterior on
+        y[:T_train], used for the training portion
+    px, dt, display : unused; kept for signature parity across inference_*.
+
+    Returns
+    -------
+    {xhat, zhat, gamma, cpll, cpll_oos, max_cpll, mdl}
+    """
+    return _causal_inference(mdl, y, T_train, cadence, train_states)
+
+
 def causal_cpll_rSLDS(mdl, y, T_split):
     """
-    Causal one-step predictive log-likelihood for the recurrent-only,
-    diagonal-Gaussian-dynamics, Gaussian-emission SLDS built in fit.py
-    (transitions='recurrent_only', dynamics='diagonal_gaussian',
-    emissions='gaussian'). Look-ahead-free GPB1 switching filter: the
+    Causal one-step predictive log-likelihood of a fitted rSLDS. The full
+    recurrent class (log_Ps + Rs + kappa; the study's default) is dispatched to
+    causal_cpll_h(h=1); otherwise the body scores the recurrent_only gate
+    (Rs, r). Standard-transition models are scored by inference_SLDS
+    (causal_cpll_h, standard branch). Look-ahead-free GPB1 switching filter: the
     predictive density of y_t uses only data up to t-1.
 
     Returns (cpll, cpll_oos), summed over t = 1 .. T-1 and t = T_split .. T-1.
@@ -170,16 +116,9 @@ def causal_cpll_rSLDS(mdl, y, T_split):
     one-step predictive log density of y_t).
 
     -------------------------------------------------------------------------
-    NUMERICAL REDESIGN (vs. the original) — what changed and why
+    NUMERICS
     -------------------------------------------------------------------------
-    The original blew up to +/-50..320 nats for free-C / identity-C fits while
-    staying sane for structured (factor1_vix) C. Root causes and fixes:
-
-    1. INIT.  Original: P0 = pinv(C0) @ R0 @ pinv(C0).T. For an ill-conditioned
-       or wide C0 (free / identity emissions) pinv(C0) is huge, so P0 — and
-       hence the predictive covariance S = C P C' + R — explodes from t=0.
-       For structured C0 it happened to be fine, which is the family split.
-       Fix: P0 is a BOUNDED, dynamics-based prior — the per-latent stationary
+    1. INIT.  P0 is a BOUNDED, dynamics-based prior — the per-latent stationary
        variance Qd/(1-rho^2) (clipped for |rho|>=1), taken as the median over
        regimes. This is principled (it is the model's own stationary spread)
        and cannot be inflated by a poorly-conditioned emission. The latent mean
@@ -200,13 +139,11 @@ def causal_cpll_rSLDS(mdl, y, T_split):
        very-negative number instead of Inf/NaN that would poison the sum. A
        model that diverges still scores as badly as it should.
 
-    The structured (factor1_vix) family — already stable — is unchanged by
-    these guards (its P never approaches the ceiling, its S is well-conditioned);
-    the guards only stop the free/identity families from returning garbage.
+    The guards never engage for well-conditioned fits.
     """
     # Full recurrent transitions (log_Ps + Rs, e.g. StickyRecurrent) are scored
     # by the shared-core h-step scorer at h=1, which carries the regime belief
-    # and includes kappa. The legacy body below is the recurrent_only gate.
+    # and includes kappa. The body below is the recurrent_only gate.
     _tr = mdl.transitions
     if hasattr(_tr, "log_Ps") and hasattr(_tr, "Rs"):
         return causal_cpll_h(mdl, y, T_split, h=1, transition_kind="recurrent")
@@ -295,7 +232,7 @@ def causal_cpll_rSLDS(mdl, y, T_split):
             Ppk = 0.5 * (Ppk + Ppk.T)
             Ck = _erow(Cs, k)
             dk = _erow(ds, k)
-            Rk = np.diag(np.exp(-_erow(invE, k)))
+            Rk = np.diag(np.exp(_erow(invE, k)))
             yhat = Ck @ mpk + dk
             S = Ck @ Ppk @ Ck.T + Rk
             comp_ll[k] = _safe_mvn_logpdf(y[t], yhat, S)
@@ -332,7 +269,7 @@ def inference_HMM(px, mdl, y, T_split, dt=1/252, display=False):
     Uses the learned per-regime means (mus), variances (sigmasq), and
     stationary transition matrix. Initial state distribution pi0 from log_pi0.
 
-    Returns {xhat, zhat, gamma, cpll, max_cpll, mdl} with xhat == y (identity).
+    Returns {xhat, zhat, gamma, cpll, cpll_oos, max_cpll, mdl} with xhat == y (identity).
     """
     y = np.asarray(y, dtype=float)
     if y.ndim == 1:
@@ -389,7 +326,7 @@ def inference_HMM(px, mdl, y, T_split, dt=1/252, display=False):
             "max_cpll": float(max_cpll), "mdl": mdl}
 
 
-def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False):
+def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False, cadence=1):
     """
     Causal inference for a fitted diagonal-Gaussian AR-HMM.
 
@@ -398,9 +335,14 @@ def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False):
     stationary transition matrix.
 
     At t = 0 there is no y_{t-1}; emission log-lik uses the intercept alone
-    (b_k, sigmasq_k) — matches cusum_overlay's ARHMM init convention.
+    (b_k, sigmasq_k).
 
-    Returns {xhat, zhat, gamma, cpll, max_cpll, mdl} with xhat == y (identity).
+    OOS labels follow the same decision convention as inference_rSLDS /
+    inference_SLDS: the label and posterior for a block starting at day t are
+    the filtered values at t-1 (data up to t-1 only), held for `cadence` days.
+    Training labels (t < T_split) are the filtered values. CPLL is unaffected.
+
+    Returns {xhat, zhat, gamma, cpll, cpll_oos, max_cpll, mdl} with xhat == y (identity).
     """
     y = np.asarray(y, dtype=float)
     if y.ndim == 1:
@@ -447,6 +389,15 @@ def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False):
         if t >= T_split:
             cpll_oos += float(log_Z)
 
+    # decision convention for OOS days: block starting at t uses the filtered
+    # posterior at t-1 (known before day t's return), held for `cadence` days
+    gamma_filt = gamma.copy()
+    block_start = max(int(T_split), 1)
+    while block_start < T:
+        block_end = min(block_start + int(cadence), T)
+        gamma[block_start:block_end] = gamma_filt[block_start - 1]
+        block_start = block_end
+
     zhat = np.argmax(gamma, axis=1).astype(int)
     xhat = y.copy()                                            # identity
     max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
@@ -456,104 +407,20 @@ def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False):
             "max_cpll": float(max_cpll), "mdl": mdl}
 
 
-def filter_states_causal(y, mdl, model_type, pi0):
-    """
-    Causal (filtered) state inference for HMM and AR-HMM models.
-
-    At each time t = 0, ..., T-1, returns argmax_k P(z_t = k | y_{0:t}) — that is,
-    the filtered posterior using ONLY observations up to and including t. No
-    backward pass, no smoothing.
-
-    This is the look-ahead-free alternative to Viterbi/expected_states on an
-    out-of-sample window.
-
-    Parameters
-    ----------
-    y : array (T, N) or (T,)
-        Observation sequence.
-    mdl : fitted ssm.HMM (as produced by fit_HMM or fit_AR_HMM).
-    model_type : "hmm" or "arhmm".
-    pi0 : array (K,)
-        Initial discrete prior over states at t=0.
-
-    Returns
-    -------
-    zhat : array (T,), dtype int
-        Causal filtered argmax state at each t.
-    """
-    from scipy.special import logsumexp
-
-    y = np.asarray(y, dtype=float)
-    if y.ndim == 1:
-        y = y[:, None]
-    T, N = y.shape
-
-    P    = np.asarray(mdl.transitions.transition_matrix, dtype=float)   # (K, K)
-    logP = np.log(np.clip(P, 1e-300, None))
-    K    = P.shape[0]
-
-    if model_type == "hmm":
-        mus  = np.asarray(mdl.observations.mus,     dtype=float)        # (K, N)
-        sig2 = np.clip(np.asarray(mdl.observations.sigmasq, dtype=float), 1e-12, None)
-    elif model_type == "arhmm":
-        A_obs = np.asarray(mdl.observations.As,      dtype=float)       # (K, N, N)
-        b_obs = np.asarray(mdl.observations.bs,      dtype=float)       # (K, N)
-        sig2  = np.clip(np.asarray(mdl.observations.sigmasq, dtype=float), 1e-12, None)
-    else:
-        raise ValueError(f"filter_states_causal: unsupported model_type {model_type!r}")
-
-    # Log-alpha recursion (filtered log posteriors, unnormalised; normalise per step for numerical stability)
-    pi0 = np.asarray(pi0, dtype=float).reshape(-1)
-    log_pi0 = np.log(np.clip(pi0, 1e-300, None))
-    log_alpha = np.full((T, K), -np.inf)
-    zhat = np.zeros(T, dtype=int)
-
-    # t = 0: emission ll depends on model_type
-    if model_type == "hmm":
-        ll0 = -0.5 * np.sum((y[0] - mus)**2 / sig2 + np.log(2*np.pi*sig2), axis=1)
-    else:  # arhmm: at t=0 we have no y_{-1}; use intercept b_obs as prediction
-        ll0 = -0.5 * np.sum((y[0] - b_obs)**2 / sig2 + np.log(2*np.pi*sig2), axis=1)
-    log_alpha[0] = log_pi0 + ll0
-    log_alpha[0] -= logsumexp(log_alpha[0])   # normalise
-    zhat[0] = int(np.argmax(log_alpha[0]))
-
-    # Forward recursion
-    for t in range(1, T):
-        # predict: log p(z_t=j | y_{0:t-1}) = logsumexp_i( log_alpha[t-1,i] + logP[i,j] )
-        log_pred = logsumexp(log_alpha[t-1][:, None] + logP, axis=0)   # (K,)
-
-        # emission ll at t
-        if model_type == "hmm":
-            ll_t = -0.5 * np.sum((y[t] - mus)**2 / sig2 + np.log(2*np.pi*sig2), axis=1)
-        else:  # arhmm
-            y_prev = y[t-1]
-            ll_t = np.empty(K)
-            for j in range(K):
-                eps = y[t] - (A_obs[j] @ y_prev + b_obs[j])
-                ll_t[j] = -0.5 * np.sum(eps**2 / sig2[j] + np.log(2*np.pi*sig2[j]))
-
-        log_alpha[t] = log_pred + ll_t
-        log_alpha[t] -= logsumexp(log_alpha[t])   # normalise
-        zhat[t] = int(np.argmax(log_alpha[t]))
-
-    return zhat
-
-
 # ----------------------------------------------------------------------------
 # causal_cpll_SLDS — true causal one-step predictive LL for a standard SLDS
 #
-# Same GPB1 filter as causal_cpll_rSLDS except:
-#   - rSLDS gate: log_pz[k] = (Rs @ m + r)[k]          (depends on x_{t-1})
-#   - SLDS  gate: log_bz_pred = logsumexp(log_bz + log_Ps, axis=0)
-#                                                      (Markov chain on z)
-# Tracks a filtered belief b_z over the K regimes; everything else (per-regime
-# Kalman predict/update, GPB1 collapse of x) is identical. Comparable on the
-# same scale as inference_HMM / inference_ARHMM / causal_cpll_rSLDS.
+# Same model as causal_cpll_h(transition_kind="standard", h=1) but with its own
+# numerics: P0/m0 from pinv(C0), explicit inverse, no eigenvalue cap. Gate:
+# log_bz_pred = logsumexp(log_bz + log_Ps, axis=0) (Markov chain on z).
+# Not used for scoring: inference_SLDS calls the shared causal_cpll_h.
 # ----------------------------------------------------------------------------
 
 def causal_cpll_SLDS(mdl, y, T_split):
     """
     transitions='standard', dynamics='diagonal_gaussian', emissions='gaussian'.
+    Uses the EFFECTIVE transition matrix (kappa included for the sticky
+    standard class, via effective_log_Ps).
     Returns (cpll, cpll_oos): cpll = sum_{t=1..T-1} log p(y_t | y_{0:t-1});
     cpll_oos = the same sum restricted to t >= T_split.
     """
@@ -567,7 +434,11 @@ def causal_cpll_SLDS(mdl, y, T_split):
     As     = np.asarray(mdl.dynamics.As, dtype=float)          # (K, D, D)
     bs     = np.asarray(mdl.dynamics.bs, dtype=float)          # (K, D)
     Qd     = np.clip(np.asarray(mdl.dynamics.sigmasq, dtype=float), 1e-12, None)
-    log_Ps = np.asarray(mdl.transitions.log_Ps, dtype=float)   # (K, K)
+    # the EFFECTIVE transition matrix (normalise(log_Ps + kappa*I) for the sticky
+    # standard class); raw log_Ps only for classes without a kappa
+    _lp_eff = effective_log_Ps(mdl.transitions, K)
+    log_Ps = (np.asarray(_lp_eff, dtype=float) if _lp_eff is not None
+              else np.asarray(mdl.transitions.log_Ps, dtype=float))   # (K, K)
     Cs     = np.asarray(mdl.emissions.Cs, dtype=float)
     ds     = np.asarray(mdl.emissions.ds, dtype=float)
     invE   = np.asarray(mdl.emissions.inv_etas, dtype=float)
@@ -579,7 +450,7 @@ def causal_cpll_SLDS(mdl, y, T_split):
 
     # init belief over x_0 from y_0 via the shared/first emission row
     C0 = Cs[0]; d0 = ds[0]
-    R0 = np.diag(np.exp(-invE[0]))
+    R0 = np.diag(np.exp(invE[0]))
     Cpinv = np.linalg.pinv(C0)
     m = Cpinv @ (y[0] - d0)
     P = Cpinv @ R0 @ Cpinv.T + 1e-6 * np.eye(D)
@@ -601,7 +472,7 @@ def causal_cpll_SLDS(mdl, y, T_split):
             mpk = As[k] @ m + bs[k]
             Ppk = As[k] @ P @ As[k].T + np.diag(Qd[k])
             Ck = _erow(Cs, k); dk = _erow(ds, k)
-            Rk = np.diag(np.exp(-_erow(invE, k)))
+            Rk = np.diag(np.exp(_erow(invE, k)))
             yhat = Ck @ mpk + dk
             S = Ck @ Ppk @ Ck.T + Rk
             comp_ll[k] = _mvn_logpdf(y[t], yhat, S)
@@ -629,78 +500,17 @@ def causal_cpll_SLDS(mdl, y, T_split):
 
 
 # ============================================================================
-# inference_SLDS — same expanding-window scheme as inference_rSLDS;
-# only the cpll call changes (standard transitions instead of recurrent).
+# inference_SLDS — same causal filter as inference_rSLDS (standard branch).
 # ============================================================================
 
-def inference_SLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False):
+def inference_SLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False,
+                   train_states=None):
     """
-    OOS inference for a fitted standard SLDS. Smoothing helper, expanding-
-    window walk-forward and GPB1 collapse logic are identical to
-    inference_rSLDS — the variational posterior, most_likely_states and
-    expected_states all work for standard transitions unchanged. Only the
-    causal one-step predictive log-likelihood (causal_cpll_SLDS) differs.
+    OOS inference for a fitted standard (fixed-transition) SLDS: identical to
+    inference_rSLDS (same causal GPB1 filter, _causal_inference) on the
+    standard branch with the effective matrix (kappa included).
     """
-    y = np.asarray(y, dtype=float)
-    if y.ndim == 1:
-        y = y[:, None]
-    T, N = y.shape
-    T_train = int(T_train); cadence = int(cadence)
-    assert cadence >= 1, f"cadence must be >= 1, got {cadence}"
-    assert 0 <= T_train <= T, f"T_train={T_train} out of range for T={T}"
-
-    K = int(mdl.K); D = int(mdl.D)
-
-    def _smooth(y_window):
-        Tw = y_window.shape[0]
-        Fs = getattr(mdl.emissions, "Fs", [])
-        D_in = Fs[0].shape[1] if len(Fs) else 0
-        inputs = np.zeros((Tw, D_in))
-        mask = np.ones_like(y_window, dtype=bool)
-        q = mdl._make_variational_posterior(
-            variational_posterior="structured_meanfield",
-            datas=[y_window], inputs=[inputs], masks=[mask], tags=[None],
-            method="smf",
-        )
-        x_smooth = q.mean_continuous_states[0]
-        z_smooth = mdl.most_likely_states(x_smooth, y_window)
-        g_smooth, *_ = mdl.expected_states(x_smooth, y_window, mask=mask)
-        return x_smooth, z_smooth, g_smooth
-
-    # short-circuit: no OOS expansion needed
-    if T_train >= T or (T_train + cadence) > T:
-        x_full, z_full, g_full = _smooth(y)
-        max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
-        cpll, cpll_oos = causal_cpll_SLDS(mdl, y, T_split=T_train)
-        return {"xhat": x_full, "zhat": z_full.astype(int), "gamma": g_full,
-                "cpll": float(cpll), "cpll_oos": float(cpll_oos),
-                "max_cpll": float(max_cpll), "mdl": mdl}
-
-    xhat  = np.zeros((T, D))
-    zhat  = np.zeros(T,  dtype=int)
-    gamma = np.zeros((T, K))
-
-    if T_train > 0:
-        x_tr, z_tr, g_tr = _smooth(y[:T_train])
-        xhat[:T_train]  = x_tr
-        zhat[:T_train]  = z_tr.astype(int)
-        gamma[:T_train] = g_tr
-
-    block_start = T_train
-    while block_start < T:
-        block_end = min(block_start + cadence, T)
-        x_d, z_d, g_d = _smooth(y[:block_start])
-        xhat[block_start:block_end]  = x_d[-1]
-        zhat[block_start:block_end]  = int(z_d[-1])
-        gamma[block_start:block_end] = g_d[-1]
-        block_start = block_end
-
-    cpll, cpll_oos = causal_cpll_SLDS(mdl, y, T_split=T_train)
-    max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
-    return {"xhat": xhat, "zhat": zhat, "gamma": gamma,
-            "cpll": float(cpll), "cpll_oos": float(cpll_oos),
-            "max_cpll": float(max_cpll), "mdl": mdl}
-
+    return _causal_inference(mdl, y, T_train, cadence, train_states)
 
 
 # ============================================================================
@@ -708,11 +518,12 @@ def inference_SLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False):
 #
 # The candidate (fitted rSLDS) is compared against a null that shares EVERY
 # regime-conditional parameter (dynamics A,b,Q; emissions C,d,S) and differs
-# ONLY in the transition mechanism: the recurrent gate softmax(R x + r) is
-# replaced by a fixed time-homogeneous K x K matrix, estimated on the same
+# ONLY in the transition mechanism: the recurrent gate (log_Ps + R x + kappa I;
+# softmax(R x + r) for the recurrent_only class) is replaced by a fixed
+# time-homogeneous K x K matrix, estimated on the same
 # training window with all other parameters frozen (best-response null, via
 # the same causal filter likelihood used for scoring). The comparison is
-# nested with a single degree of freedom, so any predictive difference is
+# nested (R=0 recovers a fixed matrix), so any predictive difference is
 # attributable to the state dependence of the transitions alone, and an
 # rSLDS/SLDS fit-collapse asymmetry cannot occur (both models own the same
 # regime-conditional densities).
@@ -724,8 +535,8 @@ def inference_SLDS(px, mdl, y, T_train, cadence, dt=1/252, display=False):
 # transition model barely enters the score; at h > 1 it is the only source
 # of regime-forecast information. Numerics are IDENTICAL for both transition
 # kinds (bounded dynamics-based P0, guarded lstsq seed, adaptive-jitter
-# Cholesky density, eigenvalue cap); the recurrent path at h = 1 reproduces
-# causal_cpll_rSLDS exactly. The gate is evaluated at the collapsed predicted
+# Cholesky density, eigenvalue cap); at h = 1 the recurrent_only path
+# reproduces the causal_cpll_rSLDS body. The gate is evaluated at the collapsed predicted
 # latent mean (point-gate approximation, as in the one-step scorer).
 # ============================================================================
 
@@ -762,7 +573,7 @@ def _t3_cap_cov(P):
 
 
 def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
-                  log_Ps=None, log_pi0=None):
+                  log_Ps=None, log_pi0=None, return_filter=False):
     """
     h-step causal predictive log-likelihood, summed over all forecast targets
     t' = h .. T-1 (full) and over t' >= T_split (OOS). Each target conditions
@@ -773,15 +584,17 @@ def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
         collapsed predicted mean (Linderman rSLDS(ro); memoryless prior).
     transition_kind = "recurrent": full rSLDS(s) -- per-state matrix plus
         shared gate, log p(z'=j|z=i,x) prop log_Ps[i,j] + Rs[j].m + kappa*1[i==j]
-        (kappa read from mdl.transitions if present); the regime belief is
+        (kappa folded in via mdl.transitions.effective_log_Ps()); the regime belief is
         carried through the filter. At Rs = 0 this branch is EXACTLY the
         "standard" branch with matrix log_Ps + kappa*I (the nesting identity).
     transition_kind = "standard": homogeneous matrix; pass log_Ps (K, K) and
         log_pi0 (K,) explicitly (the matched null), or they are read from
         mdl.transitions / mdl.init_state_distn.
 
-    Returns (cpll_h, cpll_h_oos). For h = 1 the recurrent path reproduces
-    causal_cpll_rSLDS (same filter, same numerics).
+    Returns (cpll_h, cpll_h_oos). For h = 1 the recurrent_only path reproduces
+    the causal_cpll_rSLDS body. return_filter=True also returns the filtered
+    regime probabilities p(z_t | y_0..t), shape (T, K), and the collapsed
+    filtered latent mean, shape (T, D) (row 0: the prior state).
     """
     y = np.asarray(y, dtype=float)
     if y.ndim == 1:
@@ -832,7 +645,7 @@ def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
             log_pi0 = np.asarray(mdl.init_state_distn.log_pi0, dtype=float)
         log_pi0 = log_pi0 - logsumexp(log_pi0)
 
-    Rk_all = [np.diag(np.exp(-_erow(invE, k))) for k in range(K)]
+    Rk_all = [np.diag(np.exp(_erow(invE, k))) for k in range(K)]
     Ck_all = [_erow(Cs, k) for k in range(K)]
     dk_all = [_erow(ds, k) for k in range(K)]
 
@@ -890,6 +703,11 @@ def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
 
     cpll_h = 0.0
     cpll_h_oos = 0.0
+    if return_filter:
+        filt_g = np.zeros((T, K))
+        filt_m = np.zeros((T, D))
+        filt_g[0] = np.exp(log_bz - logsumexp(log_bz))
+        filt_m[0] = m
     # forecast from the origin t = 0 state (no update yet) for target t = h
     if h <= T - 1:
         val = _forecast(m, P, log_bz, y[h])
@@ -925,6 +743,9 @@ def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
             P_new += w[k] * (P_upd[k] + dmk @ dmk.T)
         m, P = m_new, _t3_cap_cov(P_new)
         log_bz = joint - denom
+        if return_filter:
+            filt_g[t] = np.exp(log_bz)
+            filt_m[t] = m
 
         # ---- h-step forecast from the state at origin t ----
         tgt = t + h
@@ -934,10 +755,12 @@ def causal_cpll_h(mdl, y, T_split, h=4, transition_kind="recurrent",
             if tgt >= T_split:
                 cpll_h_oos += val
 
+    if return_filter:
+        return float(cpll_h), float(cpll_h_oos), filt_g, filt_m
     return float(cpll_h), float(cpll_h_oos)
 
 
-def fit_null_transitions(mdl_r, y_tr, zhat_tr=None, n_grid=9, gss_iter=0,
+def fit_null_transitions(mdl_r, y_tr, zhat_tr=None, max_eval=5, n_sweeps=2,
                          sticky_alpha=None, sticky_kappa=None):
     """
     Estimate the matched null's (log_Ps, log_pi0) on the training window with
@@ -948,16 +771,17 @@ def fit_null_transitions(mdl_r, y_tr, zhat_tr=None, n_grid=9, gss_iter=0,
     p_k = P[k->k] -- with the remaining 1-p_k mass split across the other
     states in the proportions of the warm-start counts (the decoded-path
     transition counts, Laplace-smoothed). This reduces the row to a smooth 1-D
-    problem on p_k in (0, 1), solved by a coarse grid followed by golden-
-    section refinement. For K = 2 this is exactly the single free parameter of
-    a 2x2 homogeneous matrix; the objective and optimum are identical to a
-    full matrix search, at a few dozen filter passes instead of hundreds.
-    Rows are optimized coordinate-wise (one pass; the rows are near-separable
-    in the causal likelihood and a single sweep is stable in practice). Falls
-    back to the warm-start row if a sweep does not improve on it.
+    problem on p_k in (0, 1), solved by a bounded Brent search over logit(p_k)
+    (logit concentrates accuracy near p = 1, where persistent regimes sit).
+    For K = 2 the stay-probability is the single free parameter of each row.
+    Rows are optimized coordinate-wise over n_sweeps sweeps (the rows interact
+    through the filter, so a single sweep from the warm start can stop short),
+    with at most max_eval Brent evaluations per row and sweep -- the same total
+    number of filter passes as the former 9-point grid. A row keeps its current
+    value if the search does not improve on it.
 
     init_state distn is the Laplace-smoothed empirical regime frequency of the
-    decoded training path (unchanged from before).
+    decoded training path.
 
     sticky_alpha / sticky_kappa: when BOTH are given, the row objective is the
     causal filter likelihood PLUS the same sticky-Dirichlet log-prior the
@@ -966,8 +790,9 @@ def fit_null_transitions(mdl_r, y_tr, zhat_tr=None, n_grid=9, gss_iter=0,
     candidate's baseline log_Ps during EM. Without this the null is fitted by
     pure ML while the candidate is shrunk toward the measured dwell, and the
     T3 gap conflates that shrinkage with the recurrent term R.x it is meant to
-    isolate. Either being None (map runs, which set no alpha) restores the
-    historic prior-free ML null exactly.
+    isolate. Either being None gives the prior-free ML null; the study's runs
+    set no sticky_alpha (additive kappa, no Dirichlet prior), so this is the
+    null used there.
     """
     y_tr = np.asarray(y_tr, dtype=float)
     if y_tr.ndim == 1:
@@ -1035,30 +860,24 @@ def fit_null_transitions(mdl_r, y_tr, zhat_tr=None, n_grid=9, gss_iter=0,
     if K == 1:
         return np.zeros((1, 1)), log_pi0    # log P[0->0]=0; no free parameter
 
-    for k in range(K):
-        f0 = _obj_row(k, float(P0[k, k]))
-        # coarse grid
-        grid = np.linspace(EPS, 1.0 - EPS, n_grid)
-        fg = np.array([_obj_row(k, float(p)) for p in grid])
-        j = int(np.argmin(fg))
-        a = grid[max(j - 1, 0)]; b = grid[min(j + 1, n_grid - 1)]
-        # golden-section refine on [a, b]
-        gr = (np.sqrt(5.0) - 1.0) / 2.0
-        c = b - gr * (b - a); d = a + gr * (b - a)
-        fc = _obj_row(k, float(c)); fd = _obj_row(k, float(d))
-        for _ in range(gss_iter):
-            if fc < fd:
-                b, d, fd = d, c, fc
-                c = b - gr * (b - a); fc = _obj_row(k, float(c))
-            else:
-                a, c, fc = c, d, fd
-                d = a + gr * (b - a); fd = _obj_row(k, float(d))
-        p_star = 0.5 * (a + b)
-        f_star = _obj_row(k, float(p_star))
-        # keep the best of {warm start, grid argmin, refined}
-        cands = [(f0, float(P0[k, k])), (fg[j], float(grid[j])), (f_star, float(p_star))]
-        _, p_best = min(cands, key=lambda t: t[0])
-        Pmat[k] = _row_from_p(k, p_best)
+    def _expit(u):
+        return 1.0 / (1.0 + np.exp(-u))
+
+    u_lo = float(np.log(EPS / (1.0 - EPS)))
+    u_hi = -u_lo
+    for _sweep in range(int(n_sweeps)):
+        for k in range(K):
+            p_cur = float(Pmat[k, k])
+            f_cur = _obj_row(k, p_cur)
+            # bounded Brent on u = logit(p)
+            res = minimize_scalar(lambda u: _obj_row(k, float(_expit(u))),
+                                  bounds=(u_lo, u_hi), method="bounded",
+                                  options={"maxiter": int(max_eval), "xatol": 1e-3})
+            p_star = float(_expit(res.x))
+            f_star = float(res.fun)
+            # keep the better of {current row, Brent optimum}
+            _, p_best = min([(f_cur, p_cur), (f_star, p_star)], key=lambda t: t[0])
+            Pmat[k] = _row_from_p(k, p_best)
 
     log_Ps = np.log(np.clip(Pmat, 1e-300, None))
     log_Ps = log_Ps - logsumexp(log_Ps, axis=1, keepdims=True)
@@ -1076,16 +895,17 @@ def t3_pair_scores(mdl_r, y_tr, y_joint, T_split, t3_h, zhat_tr=None,
         cpll{h}_null_oos   — matched-null h-step OOS CPLL
         t3_gap_h{h}        — their difference (the T3 per-batch gap)
     """
-    # The null inherits the candidate's stickiness prior so the gap below
-    # isolates R.x and not the prior shrinkage. See fit_null_transitions.
+    # With a Dirichlet stickiness prior (sticky_alpha set) the null inherits it
+    # so the gap isolates R.x; without one (the study) it is the ML null.
+    # See fit_null_transitions.
     log_Ps, log_pi0 = fit_null_transitions(mdl_r, y_tr, zhat_tr=zhat_tr,
                                            sticky_alpha=sticky_alpha,
                                            sticky_kappa=sticky_kappa)
     # auto-detect the candidate's transition kind from its parameters:
     # Rs + r -> recurrent_only (rSLDS(ro)); Rs + log_Ps -> recurrent (rSLDS(s))
     tr = mdl_r.transitions
-    # log_Ps is checked FIRST: it exists only on the full recurrent class, so
-    # detection cannot be corrupted by an incidental .r attribute.
+    # among rSLDS classes only RecurrentTransitions carries both Rs and log_Ps,
+    # so detection cannot be corrupted by an incidental .r attribute.
     if hasattr(tr, "Rs") and hasattr(tr, "log_Ps"):
         cand_kind = "recurrent"
     elif hasattr(tr, "Rs") and hasattr(tr, "r"):

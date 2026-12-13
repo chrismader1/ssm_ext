@@ -47,7 +47,8 @@ def compute_stability_margin(mdl, model_type):
     spectral radius of each A_k is < 1.
 
     Decision: 'accept' if all margins > 0, else 'reject'
-    For HMM there are no latent dynamics; returns ([], 'n/a').
+    For HMM / AR-HMM (model_type "hmm"/"arhmm") no latent dynamics are checked;
+    returns ([], 'n/a').
     """
     if model_type in ("hmm", "arhmm"):
         return np.array([]), 'n/a'
