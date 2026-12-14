@@ -70,8 +70,15 @@ def _causal_inference(mdl, y, T_train, cadence, train_states=None):
         zhat[block_start:block_end] = int(np.argmax(g_f[block_start - 1]))
         block_start = block_end
 
+    # causal label for EVERY t (training portion included): the filtered regime
+    # at t - 1 (data up to t - 1), the same convention as the OOS labels; used
+    # for regime statistics consistent with the OOS decision labels
+    zhat_causal = np.r_[int(np.argmax(g_f[0])),
+                        np.argmax(g_f[:-1], axis=1)].astype(int)
+
     max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
     return {"xhat": xhat, "zhat": zhat, "gamma": gamma,
+            "zhat_causal": zhat_causal,
             "cpll": float(cpll), "cpll_oos": float(cpll_oos),
             "max_cpll": float(max_cpll), "mdl": mdl}
 
@@ -402,7 +409,12 @@ def inference_ARHMM(px, mdl, y, T_split, dt=1/252, display=False, cadence=1):
     xhat = y.copy()                                            # identity
     max_cpll = max_cpll_causal_bound(y, reg_scale=1e-8)
 
+    # causal label for every t: filtered regime at t - 1 (as inference_rSLDS)
+    zhat_causal = np.r_[int(np.argmax(gamma_filt[0])),
+                        np.argmax(gamma_filt[:-1], axis=1)].astype(int)
+
     return {"xhat": xhat, "zhat": zhat, "gamma": gamma,
+            "zhat_causal": zhat_causal,
             "cpll": float(cpll), "cpll_oos": float(cpll_oos),
             "max_cpll": float(max_cpll), "mdl": mdl}
 
