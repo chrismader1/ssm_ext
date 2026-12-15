@@ -163,18 +163,12 @@ def _innovation_var(cluster_vars, rho, q_min):
     return np.maximum((1.0 - rho ** 2) * np.asarray(cluster_vars, dtype=float), q_min)
 
 
-# Fixed-emission (fund*) models: lower bound on the estimated observation noise
-# Omega, as a share of the training window's Var(y).
-OMEGA_FLOOR_SHARE = 0.25
-
-
 def _residual_obs_var(y, C, d, x_proxy, floor=1e-4):
-    """Starting value of the observation noise Omega for restricted fits: the
-    variance of y over the training window (for fully fixed emissions Omega is
-    then estimated, floored at OMEGA_FLOOR_SHARE * Var(y); see _enable_M_pass).
-    C, d, x_proxy and floor are unused and kept for the call signature."""
-    v = np.var(np.asarray(y, dtype=float), axis=0)
-    return np.clip(np.nan_to_num(v, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
+    """Observation-noise start: variance of y left unexplained by the latent
+    proxy, y - C x_proxy - d (the latents already carry the rest), floored."""
+    res = np.asarray(y, dtype=float) - np.asarray(x_proxy, dtype=float) @ np.asarray(C, dtype=float).T - np.asarray(d, dtype=float)
+    v = np.var(res, axis=0)
+    return np.clip(np.nan_to_num(v, nan=1.0, posinf=1e6, neginf=floor), floor, 1e6)
 
 
 def _closed_form_warmstart(mdl, y, params, *, closed_form_fn, trans_param_names,
@@ -837,8 +831,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         assert C.shape == (N, D),  f"C must be (N,D)=({N},{D}), got {C.shape}"
         assert d.shape == (N,),    f"d must be (N,), got {d.shape}"
 
-        # noise starts at Var(y); C, d locked. For fully fixed emissions (fund*)
-        # Omega is estimated in the M pass, floored at OMEGA_FLOOR_SHARE * Var(y).
+        # noise init at Var(y); C, d locked. For fully fixed emissions (fund*)
+        # Omega is re-estimated in every M-step (emi_mstep_noise_only).
         obs_var = np.var(y, axis=0)
         obs_var = np.clip(np.nan_to_num(obs_var, nan=1.0, posinf=1e6, neginf=1e6), 1e-8, 1e6)
         inv_etas_row = np.log(obs_var)[None, :]           # (1, N)
@@ -1163,8 +1157,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         #   - unrestricted        -> learn full C (ssm base m_step)
         #   - factor1 / _vix      -> learn the C_mask=1 loadings, then clamp fixed cells
         #                            (emi_mstep_masked); this is what estimates c_i
-        #   - fund*               -> C, d fixed; Omega estimated from Var(y),
-        #                            floored at OMEGA_FLOOR_SHARE * Var(y)
+        #   - fund*               -> C, d fixed; only the observation noise
+        #                            Omega is estimated (emi_mstep_noise_only)
         if not fixed_emissions:
             mdl.emissions.m_step = emi_mstep_base
         elif has_learnable_emissions:
@@ -1253,9 +1247,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # C and d fixed (fund*): estimate only the observation noise Omega
         # (diagonal, shared across regimes; paper: v_t^y ~ N(0, Omega)) as the
         # mean squared residual y - C x - d over the posterior state samples
-        # ssm's Laplace-EM passes in, floored at OMEGA_FLOOR_SHARE of the
-        # training window's Var(y): Omega and the latent variance are identified
-        # only through their sum, so without the floor Omega collapses to zero.
+        # ssm's Laplace-EM passes in. Same 1e-4 variance floor as the other fits.
         Cc = np.asarray(C, dtype=float)
         dc = np.asarray(d, dtype=float)
         ss = np.zeros(N)
@@ -1265,8 +1257,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                    - np.asarray(x_s, dtype=float) @ Cc.T - dc)
             ss += np.sum(res ** 2, axis=0)
             n_obs += res.shape[0]
-        var = np.maximum(ss / max(n_obs, 1),
-                         OMEGA_FLOOR_SHARE * np.var(np.asarray(y, dtype=float), axis=0))
+        var = np.maximum(ss / max(n_obs, 1), 1e-4)
         n_rows = np.asarray(mdl.emissions.inv_etas).shape[0]
         mdl.emissions.inv_etas = np.tile(np.log(var)[None, :], (n_rows, 1))
 
