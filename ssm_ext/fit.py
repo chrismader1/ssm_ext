@@ -153,6 +153,28 @@ class StickyStandard(_Stationary):
 
 
 # ---------------------------------------------------------------
+# Latent inversion for D > N (unrestricted fit_rSLDS / fit_SLDS)
+# ---------------------------------------------------------------
+
+def _invert_ridge(self, data, input=None, mask=None, tag=None, ridge=1e-6):
+    """Exact copy of the _invert_ridge attached in fit_rSLDS_restricted_em.
+    ssm's own _invert solves with C^T C, which is singular when D > N; ssm's
+    structured-mean-field posterior then catches the error and starts the latent
+    at random (warning only)."""
+    Y = np.atleast_2d(np.asarray(data, dtype=float)) # (T,N)
+    # pull correct C,d (single_subspace)
+    Cc = self.Cs[0] if self.Cs.ndim == 3 else self.Cs   # (N, D)
+    dc = self.ds[0] if self.ds.ndim == 2 else self.ds   # (N,)
+    Yc = Y - dc
+    # SVD ridge pseudoinverse: Pinv ≈ (C^T C + λI)^{-1} C^T, done via SVD
+    U, s, Vt = np.linalg.svd(Cc, full_matrices=False)   # C = U diag(S) Vt
+    s_f = s / (s**2 + ridge)
+    Pinv = (Vt.T * s_f) @ U.T                           # (D,N) = C^+
+    X = (Pinv @ (Yc.T)).T                               # (T,D)
+    return X
+
+
+# ---------------------------------------------------------------
 # Shared warm-up: closed-form (k-means) seed + occupancy-revert anchor
 # ---------------------------------------------------------------
 
@@ -441,6 +463,11 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
                                else ("Rs",)),
             C=_C0, d=_d0,
             n_iter_em=n_iter_em, seed=seed, copy_emissions=False)
+
+    # D > N: ssm's _invert fails (singular C^T C) and the posterior starts the
+    # latent at random; use the ridge pseudo-inverse (as fit_rSLDS_restricted_em)
+    if D > N:
+        mdl.emissions._invert = _invert_ridge.__get__(mdl.emissions, mdl.emissions.__class__)
 
     # FIT MODEL
     elbo, q = mdl.fit(y,
@@ -1883,6 +1910,11 @@ def fit_SLDS(y, params, n_iter_em=50, seed=None):
             mdl, y, params, closed_form_fn=fit_SLDS_restricted,
             trans_param_names=("log_Ps",), C=_C0, d=_d0,
             n_iter_em=n_iter_em, seed=seed, copy_emissions=False)
+
+    # D > N: ssm's _invert fails (singular C^T C) and the posterior starts the
+    # latent at random; use the ridge pseudo-inverse (as fit_rSLDS_restricted_em)
+    if D > N:
+        mdl.emissions._invert = _invert_ridge.__get__(mdl.emissions, mdl.emissions.__class__)
 
     elbo, q = mdl.fit(y,
                       method="laplace_em",
