@@ -54,7 +54,7 @@ from ssm_ext import (
   `"standard"` setting is the fixed-transition SLDS.
 - **Sticky transitions** (`StickyRecurrent`, `StickyRecurrentOnly`,
   `StickyStandard` in `fit.py`): a fixed additive offset `kappa` on the
-  self-transition logits (Fox et al. sticky HDP-HMM), on top of the `ssm`
+  self-transition logits (logit analogue of the Fox et al. 2011 sticky prior), on top of the `ssm`
   recurrent / standard transition models.
 - **Causal inference**: `inference_rSLDS` / `_SLDS` give out-of-sample labels
   from expanding-window smoothing (the label for day t is the last label of the

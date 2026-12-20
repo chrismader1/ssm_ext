@@ -52,10 +52,11 @@ class StickyRecurrentOnly(_RecOnly):
     ssm's `recurrent_only` implements it as a softmax,
     log p(z_t=j | x) = R_j.x + r_j, with NO dependence on z_{t-1}, so the
     discrete state carries no temporal persistence of its own. This subclass
-    adds Fox-style self-transition stickiness ("A sticky HDP-HMM with
-    application to speaker diarization", Ann. Appl. Stat. 2011): a fixed
-    scalar kappa added to the diagonal of the per-step log transition
-    matrix before normalisation,
+    adds the logit analogue of the Fox et al. (2011) sticky prior ("A sticky
+    HDP-HMM with application to speaker diarization", Ann. Appl. Stat.): a
+    fixed scalar kappa added to the diagonal of the per-step log transition
+    matrix before normalisation (kappa = ln(L-1) reproduces the sticky prior's
+    prior-mean self-transition odds L-1 at a uniform baseline with R.x = 0),
 
         log p(z_t=j | z_{t-1}=i, x) = R_j.x + r_j + kappa * 1[i==j]
 
@@ -83,8 +84,9 @@ class StickyRecurrentOnly(_RecOnly):
 class StickyRecurrent(_Recurrent):
     """Full rSLDS transitions: the ssm `recurrent` softmax gate (paper, Transition
     Model; R shared across current regimes)
-    with the SAME Fox-2011 self-transition stickiness as the other two sticky
-    classes. Combines a per-state Markov matrix with a shared recurrence term:
+    with the SAME logit stickiness (logit analogue of the Fox et al. 2011 sticky
+    prior) as the other two sticky classes. Combines a per-state Markov matrix
+    with a shared recurrence term:
 
         log p(z_t=j | z_{t-1}=i, x) = log_Ps[i,j] + R_j.x + kappa * 1[i==j]
 
@@ -122,8 +124,9 @@ class StickyRecurrent(_Recurrent):
 
 
 class StickyStandard(_Stationary):
-    """Standard (time-homogeneous) transitions carrying the SAME Fox-2011 self-
-    transition stickiness as StickyRecurrentOnly. A fixed scalar kappa is added to
+    """Standard (time-homogeneous) transitions carrying the SAME logit stickiness
+    (logit analogue of the Fox et al. 2011 sticky prior) as StickyRecurrentOnly.
+    A fixed scalar kappa is added to
     the diagonal of the per-step log transition matrix and then renormalised -- the
     IDENTICAL treatment applied to the recurrent sticky gate -- so an rSLDS-vs-SLDS
     comparison differs ONLY in the transition functional form (recurrent R.x vs a
