@@ -1,5 +1,6 @@
 # fit.py
 
+import copy
 import hashlib
 import numpy as np
 import numpy.random as npr
@@ -178,6 +179,13 @@ def _invert_ridge(self, data, input=None, mask=None, tag=None, ridge=1e-6):
 
 
 # ---------------------------------------------------------------
+# Initial variance of the structured mean-field posterior q(x) at the start of
+# Laplace-EM. ssm's default (0.01) leaves the latent direction that C does not
+# observe (D > N) diffuse, so early discrete updates depend on the Monte Carlo
+# draw of x and fits are path dependent; 1e-6 starts q(x) at the data-implied mean.
+INITIAL_VARIANCE = 1e-6
+
+
 # Shared warm-up: closed-form (k-means) seed + occupancy-revert anchor
 # ---------------------------------------------------------------
 
@@ -283,7 +291,8 @@ def _estimate_masked_loadings(C, d, y, C_mask):
 # Fit rSLDS
 # ---------------------------------------------------------------
 
-def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
+def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent",
+              initial_variance=INITIAL_VARIANCE):
     
     """
     params: dict(n_regimes, dim_latent, single_subspace)
@@ -478,7 +487,8 @@ def fit_rSLDS(y, params, n_iter_em=50, seed=None, transition_kind="recurrent"):
                       variational_posterior="structured_meanfield",
                       num_iters=n_iter_em,
                       alpha=0.5,  # Laplace-EM damping eta: new=(1-a)*M-step+a*old; same as the restricted fits
-                      initialize=False)
+                      initialize=False,
+                      variational_posterior_kwargs=dict(initial_variance=initial_variance))
 
     xhat = q.mean_continuous_states[0]
     zhat = mdl.most_likely_states(xhat, y)
@@ -727,7 +737,12 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                                    # the sticky SLDS at R=0. "standard": fixed-transition SLDS
                                    # (StickyStandard). Same kappa value, warm-up source, EM
                                    # schedule and occupancy revert as 'recurrent'.
-    sticky_kappa=None):            # additive self-transition weight; None => no stickiness
+    sticky_kappa=None,             # additive self-transition weight; None => no stickiness
+    initial_variance=INITIAL_VARIANCE,   # start variance of q(x); see INITIAL_VARIANCE
+    sampling_seed=None,      # None: Laplace-EM draws continue the `seed` stream. An int
+                             # reseeds the global RNG after the warm start, so the Monte
+                             # Carlo draws of x vary while the warm start stays fixed.
+    a_max_cap=0.99):         # upper limit of the data-driven persistence cap a_max
 
     """
     True rSLDS via ssm (Laplace EM + structured mean field):
@@ -1038,7 +1053,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # Closure local read by dyn_mstep_plain and _enforce_identifiability_and_mu.
         cluster_sizes = np.array([int((labels == old_idx).sum()) for old_idx in range(K)])
         n_min = max(int(cluster_sizes.min()), 1)
-        a_max = float(min(0.99, np.max(np.abs(cluster_ac1)) + 1.0 / np.sqrt(n_min)))
+        a_max = float(min(a_max_cap, np.max(np.abs(cluster_ac1)) + 1.0 / np.sqrt(n_min)))
 
     else:
         # k-means based init via ssm's built-in
@@ -1046,6 +1061,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         # Unrestricted path (no fixed emissions): no k-means partition, so the
         # stability bound 0.999.
         a_max = 0.999
+    mdl._a_max = a_max            # diagnostic: the persistence cap of this fit
 
     # If emissions are fixed, re-pin (initialize(y) overwrites Cs/ds/inv_etas
     # via PCA on y, which is wrong when we want C, d locked to user values).
@@ -1376,6 +1392,9 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     elbo_trace = []
     q_last = None
     _enable_M_pass()
+    if sampling_seed is not None:
+        np.random.seed(sampling_seed)
+        npr.seed(sampling_seed)
     max_attempts = 5
     cap = int(n_iter_em)
     iters_done = 0
@@ -1393,7 +1412,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                 vp = "structured_meanfield" if q_last is None else q_last
                 elbo, q_last = mdl.fit(
                     y, method="laplace_em", variational_posterior=vp,
-                    num_iters=n_this, alpha=alpha_damp, initialize=False, verbose=0)
+                    num_iters=n_this, alpha=alpha_damp, initialize=False, verbose=0,
+                    variational_posterior_kwargs=dict(initial_variance=initial_variance))
                 fit_ok = True
                 break
             except AssertionError:
@@ -1423,9 +1443,10 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         if np.isfinite(cur) and cur > best_elbo:
             best_elbo = cur
             best_snap = _snapshot()
-            q_best = q_last
             # ssm reuses and updates the same posterior object in later chunks,
-            # so keep a COPY of the best iterate's latent mean
+            # so keep a COPY of the best iterate's posterior (sharing the model,
+            # which is restored to the best parameters below) and of its latent mean
+            q_best = copy.deepcopy(q_last, memo={id(mdl): mdl})
             x_best = np.array(q_last.mean_continuous_states[0], dtype=float)
         if improved_materially:
             no_improve = 0
@@ -1451,6 +1472,8 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
         print(f"[em-fallback] K={K} D={D} N={N}: EM diverged -> closed-form fit retained", flush=True)
         base_mdl._em_converged = False
         base_mdl._em_iters = int(iters_done)
+        base_mdl._em_reverted = True      # EM result rejected: closed-form fit returned
+        base_mdl._a_max = a_max
         return x_base, z_base, np.asarray([], dtype=float), q_base, base_mdl
     else:
         raise RuntimeError("Laplace-EM failed and no closed-form fallback was available.")
@@ -1499,10 +1522,13 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
                     mdl.transitions.Rs = np.zeros_like(np.asarray(mdl.transitions.Rs))
                 mdl._em_converged = bool(converged)
                 mdl._em_iters = int(iters_done)
+                mdl._em_reverted = True
                 return (x_base, z_base, np.asarray(elbo_trace, dtype=float),
                         q_base, mdl)
             base_mdl._em_converged = bool(converged)
             base_mdl._em_iters = int(iters_done)
+            base_mdl._em_reverted = True
+            base_mdl._a_max = a_max
             return (x_base, z_base, np.asarray(elbo_trace, dtype=float),
                     q_base, base_mdl)
 
@@ -1515,6 +1541,7 @@ def fit_rSLDS_restricted_em(y, params, C=None, d=None, n_iter_em=10, seed=None,
     # convergence decision and iteration count are otherwise log-only.
     mdl._em_converged = bool(converged)
     mdl._em_iters = int(iters_done)
+    mdl._em_reverted = False
     return xhat, zhat, np.asarray(elbo_trace, dtype=float), q_use, mdl
 
 
@@ -1789,7 +1816,7 @@ def fit_AR_HMM(y, params, n_iter_em=50, seed=None):
 #      starts from a data-informed gate instead of the ssm uniform default.
 # ============================================================================
 
-def fit_SLDS(y, params, n_iter_em=50, seed=None):
+def fit_SLDS(y, params, n_iter_em=50, seed=None, initial_variance=INITIAL_VARIANCE):
     """
     params: dict(n_regimes, dim_latent, single_subspace)
     """
@@ -1924,7 +1951,8 @@ def fit_SLDS(y, params, n_iter_em=50, seed=None):
                       variational_posterior="structured_meanfield",
                       num_iters=n_iter_em,
                       alpha=0.0,
-                      initialize=False)
+                      initialize=False,
+                      variational_posterior_kwargs=dict(initial_variance=initial_variance))
 
     xhat = q.mean_continuous_states[0]
     zhat = mdl.most_likely_states(xhat, y)
